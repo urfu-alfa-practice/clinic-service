@@ -17,28 +17,51 @@ from app.models import (
     AppointmentStatus,
     EntityId,
     PatientCreate,
+    ScheduleCreate,
     VisitComplete,
     local_today,
 )
 from app.repository import ClinicRepository
 
+SCHEDULE_TIME_FIELDS = {"work_start", "work_end", "break_start", "break_end"}
+
 
 def field_errors(error: ValidationError) -> dict[str, str]:
     messages = {}
     for item in error.errors():
-        field = str(item["loc"][0])
+        location = item["loc"]
+        field = str(location[0]) if location else "__form__"
         if item["type"] == "string_too_long":
             message = f"Сократите текст до {item['ctx']['max_length']} символов."
         elif item["type"] == "value_error":
             message = str(item["ctx"]["error"])
+        elif field in SCHEDULE_TIME_FIELDS and item["type"].startswith("time_"):
+            message = "Укажите время в формате ЧЧ:ММ."
+        elif field == "date" and item["type"].startswith("date_"):
+            message = "Укажите дату в формате ГГГГ-ММ-ДД."
         elif field == "birth_date":
             message = "Укажите существующую дату рождения."
         elif field == "patient_id":
             message = "Выберите пациента из списка."
+        elif field == "clinic_id":
+            message = "Выберите поликлинику из списка."
+        elif field == "doctor_id":
+            message = "Выберите врача из списка."
         else:
             message = "Заполните поле — пробелы не считаются текстом."
         messages[field] = message
     return messages
+
+
+def default_schedule_values() -> dict[str, str]:
+    return {
+        "doctor_id": "",
+        "date": (local_today() + timedelta(days=1)).isoformat(),
+        "work_start": "09:00",
+        "work_end": "11:00",
+        "break_start": "",
+        "break_end": "",
+    }
 
 
 def create_web_router(repository: ClinicRepository, templates: Jinja2Templates) -> APIRouter:
@@ -81,6 +104,9 @@ def create_web_router(repository: ClinicRepository, templates: Jinja2Templates) 
             selected_clinic = clinics[0]
         if selected_clinic:
             slots = repository.list_slots(selected_clinic.id, selected_day)
+        notice = None
+        if request.query_params.get("notice") == "slots-created":
+            notice = "Расписание создано. Новые слоты доступны для записи."
         return render(
             request,
             "schedule.html",
@@ -89,6 +115,98 @@ def create_web_router(repository: ClinicRepository, templates: Jinja2Templates) 
             clinic=selected_clinic,
             day=selected_day,
             slots=slots,
+            notice=notice,
+        )
+
+    def schedule_management_page(
+        request: Request,
+        clinic_id: int | None,
+        *,
+        values: dict[str, str],
+        errors: dict[str, str] | None = None,
+        error: str | None = None,
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        clinics = repository.list_clinics()
+        selected_clinic = None
+        if clinic_id is not None:
+            try:
+                selected_clinic = repository.get_clinic(clinic_id)
+            except NotFoundError:
+                selected_clinic = None
+        if selected_clinic is None and clinics:
+            selected_clinic = clinics[0]
+        doctors = repository.list_doctors(selected_clinic.id) if selected_clinic else []
+        form_values = dict(values)
+        if selected_clinic is not None:
+            form_values["clinic_id"] = str(selected_clinic.id)
+        return render(
+            request,
+            "schedule_management.html",
+            status_code=status_code,
+            nav="schedule-management",
+            clinics=clinics,
+            clinic=selected_clinic,
+            doctors=doctors,
+            values=form_values,
+            errors=errors or {},
+            error=error,
+            today=local_today(),
+        )
+
+    @router.get("/schedule/manage", response_class=HTMLResponse)
+    def schedule_management(request: Request, clinic_id: EntityId | None = None) -> HTMLResponse:
+        if clinic_id is not None:
+            repository.get_clinic(clinic_id)
+        return schedule_management_page(request, clinic_id, values=default_schedule_values())
+
+    @router.post("/schedule", response_model=None)
+    def create_schedule(
+        request: Request,
+        clinic_id: Annotated[str, Form()] = "",
+        doctor_id: Annotated[str, Form()] = "",
+        date: Annotated[str, Form()] = "",
+        work_start: Annotated[str, Form()] = "",
+        work_end: Annotated[str, Form()] = "",
+        break_start: Annotated[str, Form()] = "",
+        break_end: Annotated[str, Form()] = "",
+    ) -> HTMLResponse | RedirectResponse:
+        values = {
+            "clinic_id": clinic_id,
+            "doctor_id": doctor_id,
+            "date": date,
+            "work_start": work_start,
+            "work_end": work_end,
+            "break_start": break_start,
+            "break_end": break_end,
+        }
+        try:
+            data = ScheduleCreate.model_validate(values)
+        except ValidationError as error:
+            try:
+                selected_clinic_id = int(clinic_id)
+            except ValueError:
+                selected_clinic_id = None
+            return schedule_management_page(
+                request,
+                selected_clinic_id,
+                values=values,
+                errors=field_errors(error),
+                status_code=422,
+            )
+        try:
+            repository.create_schedule(data)
+        except (ConflictError, NotFoundError) as error:
+            return schedule_management_page(
+                request,
+                data.clinic_id,
+                values=values,
+                error=str(error),
+                status_code=409 if isinstance(error, ConflictError) else 422,
+            )
+        return RedirectResponse(
+            f"/?clinic_id={data.clinic_id}&date={data.date.isoformat()}&notice=slots-created",
+            status_code=303,
         )
 
     @router.get("/patients", response_class=HTMLResponse)

@@ -1,14 +1,22 @@
 """Общие модели и правила ввода для API, HTML-форм и хранилища."""
 
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Self
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    computed_field,
+    field_validator,
+    model_validator,
+)
 
 LOCAL_TIMEZONE = timezone(timedelta(hours=3), name="МСК")
 NAME_MAX_LENGTH = 120
 NOTE_MAX_LENGTH = 4000
+SLOT_MINUTES = 30
 EntityId = Annotated[int, Field(ge=1, le=2**63 - 1)]
 
 
@@ -66,6 +74,36 @@ class Doctor(BaseModel):
     clinic_id: EntityId
     full_name: str
     specialty: str
+
+
+class ScheduleCreate(InputModel):
+    clinic_id: EntityId
+    doctor_id: EntityId
+    day: date
+    work_start: time
+    work_end: time
+    break_start: time | None = None
+    break_end: time | None = None
+
+    @field_validator("work_start", "work_end", "break_start", "break_end")
+    @classmethod
+    def validate_half_hour(cls, value: time | None) -> time | None:
+        if value is not None and (value.minute % SLOT_MINUTES or value.second or value.microsecond):
+            raise ValueError("Время должно быть кратно 30 минутам: :00 или :30.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_interval(self) -> Self:
+        if self.work_end <= self.work_start:
+            raise ValueError("Окончание работы должно быть позже начала.")
+        if (self.break_start is None) != (self.break_end is None):
+            raise ValueError("Укажите и начало, и окончание перерыва.")
+        if self.break_start is not None and self.break_end is not None:
+            if self.break_start >= self.break_end:
+                raise ValueError("Окончание перерыва должно быть позже его начала.")
+            if self.break_start < self.work_start or self.break_end > self.work_end:
+                raise ValueError("Перерыв должен находиться внутри рабочего интервала.")
+        return self
 
 
 class Slot(BaseModel):

@@ -6,7 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Form, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from pydantic import ValidationError
+from pydantic import BeforeValidator, ValidationError
 
 from app.errors import ConflictError, NotFoundError
 from app.models import (
@@ -15,22 +15,44 @@ from app.models import (
     NOTE_MAX_LENGTH,
     AppointmentCreate,
     AppointmentStatus,
+    Clinic,
+    Doctor,
     EntityId,
     PatientCreate,
+    ScheduleCreate,
     VisitComplete,
     local_today,
 )
 from app.repository import ClinicRepository
 
 
+def blank_to_none(value: object) -> object:
+    if isinstance(value, str) and not value.strip():
+        return None
+    return value
+
+
+# Пустые значения query-параметров приходят из формы как "" и означают «не выбрано».
+OptionalEntityId = Annotated[EntityId | None, BeforeValidator(blank_to_none)]
+
+
 def field_errors(error: ValidationError) -> dict[str, str]:
     messages = {}
     for item in error.errors():
-        field = str(item["loc"][0])
+        location = item["loc"]
+        field = str(location[0]) if location else "form"
         if item["type"] == "string_too_long":
             message = f"Сократите текст до {item['ctx']['max_length']} символов."
         elif item["type"] == "value_error":
             message = str(item["ctx"]["error"])
+        elif item["type"] in {"date_parsing", "date_from_datetime_parsing"}:
+            message = "Укажите дату в формате ГГГГ-ММ-ДД."
+        elif item["type"] in {"time_parsing", "time_type"}:
+            message = "Укажите время в формате ЧЧ:ММ."
+        elif item["type"] in {"int_parsing", "int_type", "int_from_float"}:
+            message = "Выберите значение из списка."
+        elif item["type"] == "missing":
+            message = "Заполните поле."
         elif field == "birth_date":
             message = "Укажите существующую дату рождения."
         elif field == "patient_id":
@@ -65,10 +87,14 @@ def create_web_router(repository: ClinicRepository, templates: Jinja2Templates) 
             request=request, name=name, context=context, status_code=status_code
         )
 
+    def doctors_by_clinic(clinics: list[Clinic]) -> dict[int, list[Doctor]]:
+        return {clinic.id: repository.list_doctors(clinic.id) for clinic in clinics}
+
     @router.get("/", response_class=HTMLResponse)
     def schedule(
         request: Request,
-        clinic_id: EntityId | None = None,
+        clinic_id: OptionalEntityId = None,
+        doctor_id: OptionalEntityId = None,
         day: Annotated[date | None, Query(alias="date")] = None,
     ) -> HTMLResponse:
         clinics = repository.list_clinics()
@@ -79,16 +105,133 @@ def create_web_router(repository: ClinicRepository, templates: Jinja2Templates) 
             selected_clinic = repository.get_clinic(clinic_id)
         elif clinics:
             selected_clinic = clinics[0]
+        grouped_doctors = doctors_by_clinic(clinics)
+        clinic_doctors = grouped_doctors.get(selected_clinic.id, []) if selected_clinic else []
+        selected_doctor = next(
+            (doctor for doctor in clinic_doctors if doctor.id == doctor_id), None
+        )
         if selected_clinic:
-            slots = repository.list_slots(selected_clinic.id, selected_day)
+            slots = repository.list_slots(
+                selected_clinic.id,
+                selected_day,
+                doctor_id=selected_doctor.id if selected_doctor else None,
+            )
+        notice = None
+        if request.query_params.get("notice") == "created":
+            created = request.query_params.get("created", "")
+            if created == "0":
+                notice = (
+                    "Новых слотов не создано: всё указанное время уже занято. "
+                    "Существующие слоты сохранены."
+                )
+            elif created.isdigit() and 0 < int(created) <= 48:
+                notice = f"Создано слотов: {created}. Существующие слоты сохранены."
+            else:
+                notice = "Расписание обновлено."
         return render(
             request,
             "schedule.html",
             nav="schedule",
             clinics=clinics,
             clinic=selected_clinic,
+            doctors_by_clinic=grouped_doctors,
+            doctor=selected_doctor,
             day=selected_day,
             slots=slots,
+            notice=notice,
+        )
+
+    def schedule_manage_page(
+        request: Request,
+        values: dict[str, str],
+        errors: dict[str, str],
+        *,
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        clinics = repository.list_clinics()
+        selected_clinic = None
+        raw_clinic_id = values.get("clinic_id", "")
+        if raw_clinic_id.isdigit():
+            try:
+                selected_clinic = repository.get_clinic(int(raw_clinic_id))
+            except NotFoundError:
+                selected_clinic = None
+        if selected_clinic is None and clinics:
+            selected_clinic = clinics[0]
+        grouped_doctors = doctors_by_clinic(clinics)
+        return render(
+            request,
+            "schedule_manage.html",
+            status_code=status_code,
+            nav="schedule_manage",
+            clinics=clinics,
+            clinic=selected_clinic,
+            doctors_by_clinic=grouped_doctors,
+            has_doctors=any(grouped_doctors.values()),
+            values=values,
+            errors=errors,
+        )
+
+    @router.get("/schedule/manage", response_class=HTMLResponse)
+    def schedule_manage(request: Request, clinic_id: OptionalEntityId = None) -> HTMLResponse:
+        clinics = repository.list_clinics()
+        selected_clinic = None
+        if clinic_id is not None:
+            selected_clinic = repository.get_clinic(clinic_id)
+        elif clinics:
+            selected_clinic = clinics[0]
+        grouped_doctors = doctors_by_clinic(clinics)
+        return render(
+            request,
+            "schedule_manage.html",
+            nav="schedule_manage",
+            clinics=clinics,
+            clinic=selected_clinic,
+            doctors_by_clinic=grouped_doctors,
+            has_doctors=any(grouped_doctors.values()),
+            values={
+                "clinic_id": str(selected_clinic.id) if selected_clinic else "",
+                "date": (local_today() + timedelta(days=1)).isoformat(),
+            },
+            errors={},
+        )
+
+    @router.post("/schedule/manage", response_model=None)
+    def create_schedule(
+        request: Request,
+        clinic_id: Annotated[str, Form()] = "",
+        doctor_id: Annotated[str, Form()] = "",
+        day: Annotated[str, Form(alias="date")] = "",
+        start_time: Annotated[str, Form()] = "",
+        end_time: Annotated[str, Form()] = "",
+        break_start: Annotated[str, Form()] = "",
+        break_end: Annotated[str, Form()] = "",
+    ) -> HTMLResponse | RedirectResponse:
+        values = {
+            "clinic_id": clinic_id,
+            "doctor_id": doctor_id,
+            "date": day,
+            "start_time": start_time,
+            "end_time": end_time,
+            "break_start": break_start,
+            "break_end": break_end,
+        }
+        try:
+            data = ScheduleCreate.model_validate(values)
+            slots = repository.create_schedule(data)
+        except ValidationError as error:
+            return schedule_manage_page(request, values, field_errors(error), status_code=422)
+        except (ConflictError, NotFoundError) as error:
+            return schedule_manage_page(
+                request,
+                values,
+                {"form": str(error)},
+                status_code=409 if isinstance(error, ConflictError) else 422,
+            )
+        return RedirectResponse(
+            f"/?clinic_id={data.clinic_id}&doctor_id={data.doctor_id}"
+            f"&date={data.date.isoformat()}&notice=created&created={len(slots)}",
+            status_code=303,
         )
 
     @router.get("/patients", response_class=HTMLResponse)

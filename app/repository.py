@@ -17,6 +17,7 @@ from app.models import (
     LabResult,
     Patient,
     PatientCreate,
+    ScheduleCreate,
     Slot,
     VisitComplete,
     local_today,
@@ -103,6 +104,24 @@ def timestamp(value: datetime) -> str:
     return value.astimezone(UTC).isoformat(timespec="seconds")
 
 
+def parse_timestamp(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def local_day_range(day: date) -> tuple[str, str]:
+    """Границы московского дня в UTC для запросов по расписанию."""
+    start = datetime.combine(day, time.min, LOCAL_TIMEZONE)
+    end = start + timedelta(days=1) if day < date.max else datetime.max.replace(tzinfo=UTC)
+    # Московская полночь 01.01.0001 выходит за нижнюю границу datetime в UTC.
+    start_utc = start.astimezone(UTC) if day > date.min else datetime.min.replace(tzinfo=UTC)
+    return timestamp(start_utc), timestamp(end)
+
+
+def local_time_label(value: datetime) -> str:
+    return value.astimezone(LOCAL_TIMEZONE).strftime("%H:%M")
+
+
 class ClinicRepository:
     def __init__(self, database_path: Path) -> None:
         self.database_path = database_path
@@ -147,16 +166,25 @@ class ClinicRepository:
 
     def list_slots(self, clinic_id: int, day: date) -> list[Slot]:
         self.get_clinic(clinic_id)
-        start = datetime.combine(day, time.min, LOCAL_TIMEZONE)
-        end = start + timedelta(days=1) if day < date.max else datetime.max.replace(tzinfo=UTC)
-        # Московская полночь 01.01.0001 выходит за нижнюю границу datetime в UTC.
-        start_utc = start.astimezone(UTC) if day > date.min else datetime.min.replace(tzinfo=UTC)
+        start, end = local_day_range(day)
         with self._connect() as connection:
             rows = connection.execute(
                 SLOT_SELECT
                 + " WHERE d.clinic_id = ? AND s.starts_at >= ? AND s.starts_at < ?"
                 + " ORDER BY s.starts_at, d.full_name, s.id",
-                (clinic_id, timestamp(start_utc), timestamp(end)),
+                (clinic_id, start, end),
+            ).fetchall()
+        return [Slot.model_validate(dict(row)) for row in rows]
+
+    def list_doctor_slots(self, doctor_id: int, day: date) -> list[Slot]:
+        self.get_doctor(doctor_id)
+        start, end = local_day_range(day)
+        with self._connect() as connection:
+            rows = connection.execute(
+                SLOT_SELECT
+                + " WHERE d.id = ? AND s.starts_at >= ? AND s.starts_at < ?"
+                + " ORDER BY s.starts_at, s.id",
+                (doctor_id, start, end),
             ).fetchall()
         return [Slot.model_validate(dict(row)) for row in rows]
 
@@ -166,6 +194,109 @@ class ClinicRepository:
         if row is None:
             raise NotFoundError("Время приёма не найдено.")
         return Slot.model_validate(dict(row))
+
+    def get_doctor(self, doctor_id: int) -> Doctor:
+        with self._connect() as connection:
+            row = connection.execute("SELECT * FROM doctors WHERE id = ?", (doctor_id,)).fetchone()
+        if row is None:
+            raise NotFoundError("Врач не найден.")
+        return Doctor.model_validate(dict(row))
+
+    def create_schedule(self, data: ScheduleCreate) -> int:
+        """Создаёт недостающие слоты интервала и возвращает их количество."""
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if (
+                connection.execute(
+                    "SELECT 1 FROM clinics WHERE id = ?", (data.clinic_id,)
+                ).fetchone()
+                is None
+            ):
+                raise NotFoundError("Поликлиника не найдена.")
+            doctor = connection.execute(
+                "SELECT clinic_id FROM doctors WHERE id = ?", (data.doctor_id,)
+            ).fetchone()
+            if doctor is None:
+                raise NotFoundError("Врач не найден.")
+            if doctor["clinic_id"] != data.clinic_id:
+                raise ConflictError("Выбранный врач не работает в этой поликлинике.")
+
+            bounds = data.slot_bounds()
+            if not bounds:
+                raise ConflictError("Интервал не содержит ни одного полного 30-минутного слота.")
+
+            break_bounds = data.break_bounds
+            break_start = break_bounds[0].astimezone(UTC) if break_bounds else None
+            break_end = break_bounds[1].astimezone(UTC) if break_bounds else None
+            rows = connection.execute(
+                """
+                SELECT s.id, s.starts_at, s.ends_at,
+                       EXISTS(
+                           SELECT 1 FROM appointments a
+                           WHERE a.slot_id = s.id AND a.status != 'cancelled'
+                       ) AS is_occupied
+                FROM slots s
+                WHERE s.doctor_id = ? AND s.starts_at < ? AND s.ends_at > ?
+                ORDER BY s.starts_at, s.id
+                """,
+                (
+                    data.doctor_id,
+                    timestamp(data.work_end),
+                    timestamp(data.work_start),
+                ),
+            ).fetchall()
+
+            generated = {(start.astimezone(UTC), end.astimezone(UTC)) for start, end in bounds}
+            reusable = set()
+            for row in rows:
+                starts_at = parse_timestamp(row["starts_at"])
+                ends_at = parse_timestamp(row["ends_at"])
+                if (
+                    break_start is not None
+                    and break_end is not None
+                    and starts_at < break_end
+                    and ends_at > break_start
+                ):
+                    raise ConflictError(
+                        "В перерыве уже есть слот "
+                        f"{local_time_label(starts_at)}–{local_time_label(ends_at)}."
+                    )
+                if row["is_occupied"]:
+                    raise ConflictError(
+                        "У врача уже есть запись на "
+                        f"{local_time_label(starts_at)}–{local_time_label(ends_at)}."
+                    )
+                pair = (starts_at, ends_at)
+                # Существующий слот с тем же временем не дублируем. Слот с действующей
+                # записью уже отсечён выше, отменённая запись созданию не мешает.
+                if pair in generated:
+                    reusable.add(pair)
+                    continue
+                raise ConflictError(
+                    "У врача уже есть слот "
+                    f"{local_time_label(starts_at)}–{local_time_label(ends_at)}, "
+                    "который пересекается с новым расписанием."
+                )
+
+            to_insert = [
+                (start, end)
+                for start, end in bounds
+                if (start.astimezone(UTC), end.astimezone(UTC)) not in reusable
+            ]
+            if to_insert:
+                try:
+                    connection.executemany(
+                        "INSERT INTO slots (doctor_id, starts_at, ends_at) VALUES (?, ?, ?)",
+                        [
+                            (data.doctor_id, timestamp(start), timestamp(end))
+                            for start, end in to_insert
+                        ],
+                    )
+                except sqlite3.IntegrityError as error:
+                    raise ConflictError(
+                        "Не удалось создать расписание: это время уже занято."
+                    ) from error
+        return len(to_insert)
 
     def list_patients(self) -> list[Patient]:
         with self._connect() as connection:

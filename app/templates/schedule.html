@@ -4,16 +4,34 @@
 <div class="page-heading">
   <div>
     <h1>Расписание приёмов</h1>
-    <p class="subtitle">Выберите поликлинику и дату, чтобы записать пациента к врачу.</p>
+    <p class="subtitle">Выберите поликлинику, врача и дату, чтобы записать пациента к врачу.</p>
   </div>
-  <a class="button button-secondary" href="/patients/new"><span aria-hidden="true">+</span> Новый пациент</a>
+  <div class="page-heading-actions">
+    <a class="button button-secondary" href="/schedule/manage{% if clinic %}?clinic_id={{ clinic.id }}{% endif %}">Управление расписанием</a>
+    <a class="button button-secondary" href="/patients/new"><span aria-hidden="true">+</span> Новый пациент</a>
+  </div>
 </div>
+{% if notice %}<div class="alert alert-success" role="status">{{ notice }}</div>{% endif %}
 {% if clinics %}
 <form class="toolbar panel" action="/" method="get">
   <div class="field clinic-field">
     <label for="clinic_id">Поликлиника</label>
     <select id="clinic_id" name="clinic_id">
       {% for item in clinics %}<option value="{{ item.id }}" {% if clinic and item.id == clinic.id %}selected{% endif %}>{{ item.name }} · {{ item.address }}</option>{% endfor %}
+    </select>
+  </div>
+  <div class="field doctor-field">
+    <label for="doctor_id">Врач</label>
+    <select id="doctor_id" name="doctor_id">
+      <option value="">Все врачи</option>
+      {% for item in clinics %}
+        {% set clinic_doctors = doctors_by_clinic.get(item.id, []) %}
+        {% if clinic_doctors %}
+        <optgroup label="{{ item.name }} · {{ item.address }}" data-clinic-id="{{ item.id }}">
+          {% for item_doctor in clinic_doctors %}<option value="{{ item_doctor.id }}" data-clinic-id="{{ item_doctor.clinic_id }}" {% if doctor and item_doctor.id == doctor.id %}selected{% endif %}>{{ item_doctor.full_name }} · {{ item_doctor.specialty }}</option>{% endfor %}
+        </optgroup>
+        {% endif %}
+      {% endfor %}
     </select>
   </div>
   <div class="field">
@@ -26,14 +44,14 @@
   <div class="panel-heading">
     <div>
       <h2 id="schedule-heading">{{ clinic.name }}</h2>
-      <p class="muted small">{{ clinic.address }} <span class="separator">/</span> {{ day.strftime('%d.%m.%Y') }}</p>
+      <p class="muted small">{{ clinic.address }} <span class="separator">/</span> {{ day.strftime('%d.%m.%Y') }}{% if doctor %} <span class="separator">/</span> {{ doctor.full_name }}{% endif %}</p>
     </div>
     <span class="availability"><span aria-hidden="true"></span> Свободно: {{ slots | selectattr('is_available') | list | length }} из {{ slots | length }}</span>
   </div>
   {% if slots %}
   <div class="table-scroll">
     <table>
-      <caption class="sr-only">Расписание {{ clinic.name }} на {{ day.strftime('%d.%m.%Y') }}</caption>
+      <caption class="sr-only">Расписание {{ clinic.name }}{% if doctor %} — {{ doctor.full_name }}{% endif %} на {{ day.strftime('%d.%m.%Y') }}</caption>
       <thead><tr><th scope="col">Время</th><th scope="col">Врач</th><th scope="col">Специальность</th><th scope="col">Доступность</th><th scope="col"><span class="sr-only">Действие</span></th></tr></thead>
       <tbody>
       {% for slot in slots %}
@@ -48,10 +66,11 @@
       </tbody>
     </table>
   </div>
-  {% else %}<div class="empty-state"><span class="empty-mark" aria-hidden="true">+</span><h3>На эту дату нет расписания</h3><p>Выберите другую дату или поликлинику.</p></div>{% endif %}
+  {% else %}<div class="empty-state"><span class="empty-mark" aria-hidden="true">+</span><h3>На эту дату нет расписания</h3><p>{% if doctor %}У выбранного врача нет слотов. Выберите другого врача или дату.{% else %}Выберите другую дату или поликлинику.{% endif %}</p></div>{% endif %}
 </section>
 <p class="page-note">Продолжительность приёма — 30 минут. Занятое и прошедшее время недоступно для новой записи.</p>
 {% else %}
 <section class="panel empty-state"><span class="empty-mark" aria-hidden="true">+</span><h2>Расписание пока не подготовлено</h2><p>Для знакомства с сервисом запустите приложение с параметром <code>--demo</code> на пустой базе.</p><a class="button button-primary" href="/patients/new">Добавить пациента</a></section>
 {% endif %}
 {% endblock %}
+{% block scripts %}<script src="{{ url_for('static', path='schedule.js') }}" defer></script>{% endblock %}

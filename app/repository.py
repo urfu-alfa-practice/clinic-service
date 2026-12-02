@@ -9,6 +9,7 @@ from pathlib import Path
 from app.errors import ConflictError, NotFoundError
 from app.models import (
     LOCAL_TIMEZONE,
+    SLOT_MINUTES,
     Appointment,
     AppointmentCreate,
     AppointmentStatus,
@@ -17,6 +18,7 @@ from app.models import (
     LabResult,
     Patient,
     PatientCreate,
+    ScheduleCreate,
     Slot,
     VisitComplete,
     local_today,
@@ -157,6 +159,92 @@ class ClinicRepository:
                 + " WHERE d.clinic_id = ? AND s.starts_at >= ? AND s.starts_at < ?"
                 + " ORDER BY s.starts_at, d.full_name, s.id",
                 (clinic_id, timestamp(start_utc), timestamp(end)),
+            ).fetchall()
+        return [Slot.model_validate(dict(row)) for row in rows]
+
+    def create_schedule(self, data: ScheduleCreate) -> list[Slot]:
+        starts = data.slot_starts()
+        if not starts:
+            raise ConflictError("Рабочий интервал не содержит ни одного слота.")
+        with self._connect() as connection:
+            # Проверка пересечений и вставка всех слотов — одна транзакция.
+            connection.execute("BEGIN IMMEDIATE")
+            if (
+                connection.execute(
+                    "SELECT 1 FROM clinics WHERE id = ?", (data.clinic_id,)
+                ).fetchone()
+                is None
+            ):
+                raise NotFoundError("Поликлиника не найдена. Выберите поликлинику из списка.")
+            if (
+                connection.execute(
+                    "SELECT 1 FROM doctors WHERE id = ? AND clinic_id = ?",
+                    (data.doctor_id, data.clinic_id),
+                ).fetchone()
+                is None
+            ):
+                raise NotFoundError(
+                    "Врач не найден в выбранной поликлинике. Обновите список врачей."
+                )
+            conflict = connection.execute(
+                """
+                SELECT starts_at, ends_at FROM slots
+                WHERE doctor_id = ? AND starts_at < ? AND ends_at > ?
+                ORDER BY starts_at LIMIT 1
+                """,
+                (
+                    data.doctor_id,
+                    timestamp(data.interval_end),
+                    timestamp(data.interval_start),
+                ),
+            ).fetchone()
+            if conflict is not None:
+                existing_starts = {
+                    datetime.fromisoformat(row["starts_at"])
+                    for row in connection.execute(
+                        """
+                        SELECT starts_at FROM slots
+                        WHERE doctor_id = ? AND starts_at >= ? AND starts_at < ?
+                        """,
+                        (
+                            data.doctor_id,
+                            timestamp(data.interval_start),
+                            timestamp(data.interval_end),
+                        ),
+                    )
+                }
+                if set(starts) == existing_starts:
+                    raise ConflictError(
+                        "На это время у врача уже создано расписание. "
+                        "Повторно слоты не добавляются, существующие данные не изменены."
+                    )
+                conflict_start = datetime.fromisoformat(conflict["starts_at"]).astimezone(
+                    LOCAL_TIMEZONE
+                )
+                conflict_end = datetime.fromisoformat(conflict["ends_at"]).astimezone(
+                    LOCAL_TIMEZONE
+                )
+                raise ConflictError(
+                    "Интервал пересекается с расписанием врача: "
+                    f"{conflict_start:%H:%M}–{conflict_end:%H:%M}. "
+                    "Выберите другое время; существующие слоты не изменены."
+                )
+            slot_ids = []
+            for start in starts:
+                cursor = connection.execute(
+                    "INSERT INTO slots (doctor_id, starts_at, ends_at) VALUES (?, ?, ?)",
+                    (
+                        data.doctor_id,
+                        timestamp(start),
+                        timestamp(start + timedelta(minutes=SLOT_MINUTES)),
+                    ),
+                )
+                assert cursor.lastrowid is not None
+                slot_ids.append(cursor.lastrowid)
+            placeholders = ", ".join("?" for _ in slot_ids)
+            rows = connection.execute(
+                SLOT_SELECT + f" WHERE s.id IN ({placeholders}) ORDER BY s.starts_at",
+                slot_ids,
             ).fetchall()
         return [Slot.model_validate(dict(row)) for row in rows]
 

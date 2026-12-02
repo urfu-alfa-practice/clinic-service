@@ -17,6 +17,7 @@ from app.models import (
     LabResult,
     Patient,
     PatientCreate,
+    ScheduleCreate,
     Slot,
     VisitComplete,
     local_today,
@@ -103,6 +104,15 @@ def timestamp(value: datetime) -> str:
     return value.astimezone(UTC).isoformat(timespec="seconds")
 
 
+def format_local_range(start: datetime, end: datetime) -> str:
+    """Время слота по МСК для сообщений об ошибках."""
+    start_local = start.astimezone(LOCAL_TIMEZONE)
+    end_local = end.astimezone(LOCAL_TIMEZONE)
+    if start_local.date() == end_local.date():
+        return f"{start_local:%d.%m.%Y, %H:%M}–{end_local:%H:%M}"
+    return f"{start_local:%d.%m.%Y, %H:%M} – {end_local:%d.%m.%Y, %H:%M}"
+
+
 class ClinicRepository:
     def __init__(self, database_path: Path) -> None:
         self.database_path = database_path
@@ -145,6 +155,13 @@ class ClinicRepository:
             ).fetchall()
         return [Doctor.model_validate(dict(row)) for row in rows]
 
+    def get_doctor(self, doctor_id: int) -> Doctor:
+        with self._connect() as connection:
+            row = connection.execute("SELECT * FROM doctors WHERE id = ?", (doctor_id,)).fetchone()
+        if row is None:
+            raise NotFoundError("Врач не найден.")
+        return Doctor.model_validate(dict(row))
+
     def list_slots(self, clinic_id: int, day: date) -> list[Slot]:
         self.get_clinic(clinic_id)
         start = datetime.combine(day, time.min, LOCAL_TIMEZONE)
@@ -166,6 +183,51 @@ class ClinicRepository:
         if row is None:
             raise NotFoundError("Время приёма не найдено.")
         return Slot.model_validate(dict(row))
+
+    def create_schedule(self, data: ScheduleCreate) -> list[Slot]:
+        """Создаёт все получасовые слоты интервала одной транзакцией."""
+        work_start, work_end = data.work_bounds()
+        bounds = data.slot_bounds()
+        created: list[int] = []
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            doctor = connection.execute(
+                "SELECT clinic_id FROM doctors WHERE id = ?", (data.doctor_id,)
+            ).fetchone()
+            if doctor is None:
+                raise NotFoundError("Врач не найден.")
+            if doctor["clinic_id"] != data.clinic_id:
+                # Страховка: интерфейс проверяет это до вызова и показывает ошибку поля.
+                raise ConflictError("Выберите врача из выбранной поликлиники.")
+            # Пересечение ищем по всему интервалу, включая перерыв.
+            overlap = connection.execute(
+                """
+                SELECT starts_at, ends_at FROM slots
+                WHERE doctor_id = ? AND starts_at < ? AND ends_at > ?
+                ORDER BY starts_at LIMIT 1
+                """,
+                (data.doctor_id, timestamp(work_end), timestamp(work_start)),
+            ).fetchone()
+            if overlap is not None:
+                raise ConflictError(
+                    "Интервал пересекается с расписанием врача: "
+                    + format_local_range(
+                        datetime.fromisoformat(overlap["starts_at"]),
+                        datetime.fromisoformat(overlap["ends_at"]),
+                    )
+                    + "."
+                )
+            try:
+                for start, end in bounds:
+                    cursor = connection.execute(
+                        "INSERT INTO slots (doctor_id, starts_at, ends_at) VALUES (?, ?, ?)",
+                        (data.doctor_id, timestamp(start), timestamp(end)),
+                    )
+                    assert cursor.lastrowid is not None
+                    created.append(cursor.lastrowid)
+            except sqlite3.IntegrityError as error:
+                raise ConflictError("Расписание на это время уже создано.") from error
+        return [self.get_slot(slot_id) for slot_id in created]
 
     def list_patients(self) -> list[Patient]:
         with self._connect() as connection:

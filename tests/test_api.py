@@ -179,3 +179,130 @@ def test_date_without_schedule(client: TestClient) -> None:
         ).json()
         == []
     )
+
+
+def test_create_schedule_with_break(client: TestClient) -> None:
+    schedule_date = (local_today() + timedelta(days=10)).isoformat()
+    response = client.post(
+        "/api/slots",
+        json={
+            "clinic_id": 1,
+            "doctor_id": 1,
+            "date": schedule_date,
+            "work_start": "09:00",
+            "work_end": "11:00",
+            "break_start": "09:30",
+            "break_end": "10:00",
+        },
+    )
+    assert response.status_code == 201
+    assert response.headers["location"] == f"/api/slots?clinic_id=1&date={schedule_date}"
+    slots = response.json()
+    assert [slot["starts_at"][11:16] for slot in slots] == ["06:00", "07:00", "07:30"]
+    assert client.get(response.headers["location"]).json()[-3:] == slots
+
+
+def test_create_schedule_without_break(client: TestClient) -> None:
+    schedule_date = (local_today() + timedelta(days=11)).isoformat()
+    response = client.post(
+        "/api/slots",
+        json={
+            "clinic_id": 1,
+            "doctor_id": 1,
+            "date": schedule_date,
+            "work_start": "09:00",
+            "work_end": "11:00",
+        },
+    )
+    assert response.status_code == 201
+    assert [slot["starts_at"][11:16] for slot in response.json()] == [
+        "06:00",
+        "06:30",
+        "07:00",
+        "07:30",
+    ]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"work_start": "09:15"},
+        {"work_end": "09:45"},
+        {"break_start": "09:30", "break_end": None},
+        {"break_start": "09:30", "break_end": "09:30"},
+        {"break_start": "08:30", "break_end": "09:00"},
+        {"break_start": "09:30", "break_end": "10:15"},
+        {"work_start": "10:00", "work_end": "09:00"},
+        {"unexpected": True},
+    ],
+)
+def test_invalid_schedule(client: TestClient, overrides: dict) -> None:
+    payload = {
+        "clinic_id": 1,
+        "doctor_id": 1,
+        "date": (local_today() + timedelta(days=12)).isoformat(),
+        "work_start": "09:00",
+        "work_end": "11:00",
+        "break_start": "09:30",
+        "break_end": "10:00",
+    }
+    payload.update(overrides)
+    assert client.post("/api/slots", json=payload).status_code == 422
+    assert (
+        client.get(
+            "/api/slots",
+            params={"clinic_id": 1, "date": payload["date"]},
+        ).json()
+        == []
+    )
+
+
+def test_schedule_rejects_past_date_and_time_today(client: TestClient) -> None:
+    base_payload = {
+        "clinic_id": 1,
+        "doctor_id": 1,
+        "work_start": "00:00",
+        "work_end": "00:30",
+    }
+    past_date = client.post(
+        "/api/slots", json=base_payload | {"date": (local_today() - timedelta(days=1)).isoformat()}
+    )
+    past_time = client.post("/api/slots", json=base_payload | {"date": local_today().isoformat()})
+    assert past_date.status_code == 422
+    assert past_time.status_code == 422
+
+
+def test_schedule_conflict_preserves_existing_slots_and_appointments(
+    client: TestClient, repository: ClinicRepository
+) -> None:
+    appointment = client.post("/api/appointments", json={"slot_id": 1, "patient_id": 1}).json()
+    slot = repository.get_slot(1)
+    local_start = slot.starts_at.astimezone(LOCAL_TIMEZONE)
+    response = client.post(
+        "/api/slots",
+        json={
+            "clinic_id": slot.clinic_id,
+            "doctor_id": slot.doctor_id,
+            "date": local_start.date().isoformat(),
+            "work_start": local_start.strftime("%H:%M"),
+            "work_end": (local_start + timedelta(hours=1)).strftime("%H:%M"),
+        },
+    )
+    assert response.status_code == 409
+    assert "пересекающееся" in response.json()["detail"]
+    assert client.get(f"/api/appointments/{appointment['id']}").json() == appointment
+
+
+def test_schedule_rejects_doctor_from_another_clinic(client: TestClient) -> None:
+    response = client.post(
+        "/api/slots",
+        json={
+            "clinic_id": 1,
+            "doctor_id": 3,
+            "date": (local_today() + timedelta(days=13)).isoformat(),
+            "work_start": "09:00",
+            "work_end": "10:00",
+        },
+    )
+    assert response.status_code == 404
+    assert "Врач не найден" in response.json()["detail"]

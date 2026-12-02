@@ -9,6 +9,7 @@ from pathlib import Path
 from app.errors import ConflictError, NotFoundError
 from app.models import (
     LOCAL_TIMEZONE,
+    SCHEDULE_START_IN_PAST,
     Appointment,
     AppointmentCreate,
     AppointmentStatus,
@@ -17,6 +18,7 @@ from app.models import (
     LabResult,
     Patient,
     PatientCreate,
+    ScheduleIntervalCreate,
     Slot,
     VisitComplete,
     local_today,
@@ -94,7 +96,15 @@ SCHEMA = """
         received_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS lab_results_by_patient ON lab_results (patient_id);
-    PRAGMA user_version = 1;
+"""
+
+SCHEDULE_INTERVALS_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS schedule_intervals (
+        doctor_id INTEGER NOT NULL REFERENCES doctors(id),
+        starts_at TEXT NOT NULL,
+        ends_at TEXT NOT NULL CHECK (ends_at > starts_at),
+        PRIMARY KEY (doctor_id, starts_at)
+    );
 """
 
 
@@ -121,9 +131,17 @@ class ClinicRepository:
     def initialize(self) -> None:
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
-            if connection.execute("PRAGMA user_version").fetchone()[0] > 1:
+            if connection.execute("PRAGMA user_version").fetchone()[0] == 0:
+                # executescript завершает прежнюю транзакцию, поэтому BEGIN входит в скрипт.
+                connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+            else:
+                connection.execute("BEGIN IMMEDIATE")
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if version > 2:
                 raise RuntimeError("Эта база создана более новой версией приложения.")
-            connection.executescript(SCHEMA)
+            if version < 2:
+                connection.execute(SCHEDULE_INTERVALS_SCHEMA)
+                connection.execute("PRAGMA user_version = 2")
 
     def list_clinics(self) -> list[Clinic]:
         with self._connect() as connection:
@@ -166,6 +184,45 @@ class ClinicRepository:
         if row is None:
             raise NotFoundError("Время приёма не найдено.")
         return Slot.model_validate(dict(row))
+
+    def create_schedule_interval(self, data: ScheduleIntervalCreate) -> None:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            doctor = connection.execute(
+                "SELECT 1 FROM doctors WHERE id = ? AND clinic_id = ?",
+                (data.doctor_id, data.clinic_id),
+            ).fetchone()
+            if doctor is None:
+                raise NotFoundError("Врач не найден в выбранной поликлинике.")
+            if data.starts_at <= datetime.now(LOCAL_TIMEZONE):
+                raise ConflictError(SCHEDULE_START_IN_PAST)
+            start, end = timestamp(data.starts_at), timestamp(data.ends_at)
+            overlap = connection.execute(
+                """
+                SELECT 1 FROM slots WHERE doctor_id = ?1 AND starts_at < ?2 AND ends_at > ?3
+                UNION ALL
+                SELECT 1 FROM schedule_intervals
+                WHERE doctor_id = ?1 AND starts_at < ?2 AND ends_at > ?3
+                LIMIT 1
+                """,
+                (data.doctor_id, end, start),
+            ).fetchone()
+            if overlap:
+                raise ConflictError(
+                    "Рабочий интервал пересекается с расписанием врача. "
+                    "Выберите другое время с учётом перерыва."
+                )
+            connection.execute(
+                "INSERT INTO schedule_intervals (doctor_id, starts_at, ends_at) VALUES (?, ?, ?)",
+                (data.doctor_id, start, end),
+            )
+            connection.executemany(
+                "INSERT INTO slots (doctor_id, starts_at, ends_at) VALUES (?, ?, ?)",
+                [
+                    (data.doctor_id, timestamp(start), timestamp(end))
+                    for start, end in data.slot_bounds()
+                ],
+            )
 
     def list_patients(self) -> list[Patient]:
         with self._connect() as connection:
@@ -302,7 +359,15 @@ class ClinicRepository:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             # Не дополняем даже частично заполненную базу: пользовательские данные важнее примеров.
-            for table in ("clinics", "doctors", "patients", "slots", "appointments", "lab_results"):
+            for table in (
+                "clinics",
+                "doctors",
+                "patients",
+                "slots",
+                "schedule_intervals",
+                "appointments",
+                "lab_results",
+            ):
                 if connection.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
                     return False
             populate_demo(connection, today=local_today())

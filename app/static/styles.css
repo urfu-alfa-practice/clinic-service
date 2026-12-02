@@ -29,6 +29,7 @@ nav a:hover, nav a[aria-current="page"] { color: var(--accent); border-bottom-co
 main { min-height: calc(100vh - 177px); padding-top: 46px; padding-bottom: 56px; }
 .page-heading { display: flex; align-items: center; justify-content: space-between; gap: 26px; margin-bottom: 30px; }
 .page-heading > .button { flex-shrink: 0; }
+.schedule-actions { display: flex; flex-wrap: wrap; gap: 12px; }
 .eyebrow { color: var(--accent); font-size: 10px; font-weight: 750; letter-spacing: 1.4px; text-transform: uppercase; margin: 0 0 8px; }
 h1 { font-size: clamp(27px, 3.5vw, 36px); line-height: 1.25; letter-spacing: -1px; margin: 0; font-weight: 720; overflow-wrap: anywhere; }
 h2 { font-size: 16px; line-height: 1.5; font-weight: 650; margin: 0; }
@@ -50,6 +51,7 @@ p { margin: 8px 0; }
 .toolbar .field { margin: 0; }
 .toolbar .clinic-field { flex: 1; }
 .toolbar .button { flex-shrink: 0; min-height: 44px; }
+.schedule-clinic { margin-bottom: 0; }
 .availability { color: var(--accent); background: #edf7f3; border: 1px solid #d9ece5; padding: 5px 10px; border-radius: 6px; font-size: 11px; display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 .table-scroll { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; text-align: left; }
@@ -101,6 +103,8 @@ input::placeholder { color: #718583; opacity: 1; }
 .field-hint { color: var(--muted); font-size: 11px; margin-top: 10px; }
 .field-hint a { color: var(--accent); }
 .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+.schedule-times { border: 0; margin: 0; padding: 0; min-width: 0; }
+.schedule-times legend { padding: 0; margin-bottom: 10px; font-size: 15px; font-weight: 650; }
 .form-actions { display: flex; gap: 12px; padding-top: 23px; border-top: 1px solid var(--line); flex-wrap: wrap; }
 .help-panel { padding: 18px 4px; }
 .help-panel p { color: var(--muted); font-size: 13px; margin: 18px 0; }

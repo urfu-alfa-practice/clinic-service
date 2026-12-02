@@ -1,7 +1,9 @@
+from datetime import timedelta
+
 import pytest
 from fastapi.testclient import TestClient
 
-from app.models import LOCAL_TIMEZONE
+from app.models import LOCAL_TIMEZONE, local_today
 from app.repository import ClinicRepository
 
 
@@ -62,6 +64,115 @@ def test_booking_error_keeps_selected_patient(client: TestClient) -> None:
     assert "пересекающееся время" in response.text
     assert '<option value="1" selected>' in response.text
     assert client.post("/appointments", data={"slot_id": 2, "patient_id": ""}).status_code == 422
+
+
+def test_schedule_management_creates_and_displays_slots(
+    client: TestClient, repository: ClinicRepository
+) -> None:
+    page = client.get("/schedule/manage", params={"clinic_id": 1})
+    assert page.status_code == 200
+    assert "Управление расписанием" in page.text
+    assert "Орлов Иван Петрович" in page.text
+
+    schedule_date = (local_today() + timedelta(days=10)).isoformat()
+    response = client.post(
+        "/schedule/manage",
+        data={
+            "clinic_id": 1,
+            "doctor_id": 1,
+            "date": schedule_date,
+            "work_start": "09:00",
+            "work_end": "11:00",
+            "break_start": "09:30",
+            "break_end": "10:00",
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == (
+        f"/?clinic_id=1&date={schedule_date}&notice=schedule-created"
+    )
+    schedule_page = client.get(response.headers["location"])
+    assert "Расписание создано." in schedule_page.text
+    created = [
+        slot
+        for slot in repository.list_slots(1, local_today() + timedelta(days=10))
+        if slot.doctor_id == 1
+    ]
+    assert [slot.starts_at.astimezone(LOCAL_TIMEZONE).strftime("%H:%M") for slot in created] == [
+        "09:00",
+        "10:00",
+        "10:30",
+    ]
+    assert all(f"/appointments/new?slot_id={slot.id}" in schedule_page.text for slot in created)
+
+
+def test_schedule_form_validation_preserves_values(client: TestClient) -> None:
+    schedule_date = (local_today() + timedelta(days=9)).isoformat()
+    response = client.post(
+        "/schedule/manage",
+        data={
+            "clinic_id": 1,
+            "doctor_id": 1,
+            "date": schedule_date,
+            "work_start": "09:15",
+            "work_end": "11:00",
+            "break_start": "09:30",
+            "break_end": "",
+        },
+    )
+    assert response.status_code == 422
+    assert 'value="09:15"' in response.text
+    assert f'value="{schedule_date}"' in response.text
+    assert '<option value="1" selected>' in response.text
+    assert (
+        'id="work_start" name="work_start" type="time" step="1800" value="09:15" required aria-invalid="true"'
+        in response.text
+    )
+    assert "кратно 30 минутам" in response.text
+
+
+def test_schedule_form_partial_break_error_preserves_input(client: TestClient) -> None:
+    schedule_date = (local_today() + timedelta(days=8)).isoformat()
+    response = client.post(
+        "/schedule/manage",
+        data={
+            "clinic_id": 1,
+            "doctor_id": 1,
+            "date": schedule_date,
+            "work_start": "09:00",
+            "work_end": "11:00",
+            "break_start": "09:30",
+            "break_end": "",
+        },
+    )
+    assert response.status_code == 422
+    assert 'value="09:30"' in response.text
+    assert (
+        'id="break_end" name="break_end" type="time" step="1800" value="" aria-invalid="true"'
+        in response.text
+    )
+    assert "Укажите обе границы перерыва" in response.text
+
+
+def test_schedule_form_conflict_preserves_values(
+    client: TestClient, repository: ClinicRepository
+) -> None:
+    slot = repository.get_slot(1)
+    local_start = slot.starts_at.astimezone(LOCAL_TIMEZONE)
+    response = client.post(
+        "/schedule/manage",
+        data={
+            "clinic_id": slot.clinic_id,
+            "doctor_id": slot.doctor_id,
+            "date": local_start.date().isoformat(),
+            "work_start": local_start.strftime("%H:%M"),
+            "work_end": (local_start + timedelta(hours=1)).strftime("%H:%M"),
+        },
+    )
+    assert response.status_code == 409
+    assert "пересекающееся" in response.text
+    assert f'value="{local_start.strftime("%H:%M")}"' in response.text
 
 
 def test_complete_and_escape_note(client: TestClient, past_appointment: int) -> None:

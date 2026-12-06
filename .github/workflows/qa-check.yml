@@ -144,7 +144,7 @@ jobs:
 
           jq -n --rawfile rubric .github/qa-rubric.md \
                 --rawfile user qa/prompt.txt \
-                '{model: env.LLM_MODEL, messages: [{role: "system", content: $rubric}, {role: "user", content: $user}], temperature: 0.2, max_tokens: 1500}' \
+                '{model: env.LLM_MODEL, messages: [{role: "system", content: $rubric}, {role: "user", content: $user}], temperature: 0.2, max_tokens: 4000}' \
             > qa/payload.json
 
           code=$(curl -sS -o qa/response.json -w '%{http_code}' -X POST "$LLM_BASE_URL" \
@@ -161,6 +161,9 @@ jobs:
           fi
           jq -r '.choices[0].message.content // empty' qa/response.json > qa/ai.md
           if [ ! -s qa/ai.md ]; then
+            echo "content is empty; finish_reason and response head:" >&2
+            jq -c '.choices[0] | {finish_reason, message}' qa/response.json 2>/dev/null | head -c 800 >&2 || true
+            head -c 400 qa/response.json >&2 || true
             echo no > qa/ai_ok
           fi
 

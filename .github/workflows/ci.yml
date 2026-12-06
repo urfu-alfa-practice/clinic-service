@@ -42,7 +42,7 @@ jobs:
         run: python -m playwright install --with-deps chromium
 
       - name: Системные тесты (e2e)
-        run: python -m pytest e2e --screenshot only-on-failure --trace retain-on-failure
+        run: python -m pytest e2e --screenshot only-on-failure --tracing retain-on-failure
 
       - name: Сохранить артефакты e2e
         if: failure()

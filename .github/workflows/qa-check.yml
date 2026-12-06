@@ -148,7 +148,10 @@ jobs:
             > qa/payload.json
 
           code=$(curl -sS -o qa/response.json -w '%{http_code}' -X POST "$LLM_BASE_URL" \
-            -H "Authorization: Bearer $LLM_API_KEY" -H "Content-Type: application/json" \
+            -H "Authorization: Bearer $LLM_API_KEY" \
+            -H "x-opencode-session: qa-$NUMBER" \
+            -H "User-Agent: clinic-qa-bot/1.0" \
+            -H "Content-Type: application/json" \
             --data @qa/payload.json || echo '000')
           if [ "$code" != "200" ]; then
             echo "models call failed: http $code" >&2

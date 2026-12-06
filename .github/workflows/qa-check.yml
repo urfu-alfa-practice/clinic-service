@@ -9,7 +9,6 @@ permissions:
   pull-requests: read
   actions: read
   contents: read
-  reactions: write
 
 concurrency:
   group: qa-${{ github.event.issue.number }}
@@ -52,7 +51,6 @@ jobs:
           if [ "$perm" = "admin" ] || [ "$perm" = "maintain" ] || [ "$perm" = "write" ]; then
             role=teacher
           elif [ "$ACTOR" != "$AUTHOR" ]; then
-            gh api -X POST "repos/$GH_REPO/issues/comments/$COMMENT_ID/reactions" -f content=minus_one
             gh issue comment "$NUMBER" --body "Запустить \`/qa-check\` может автор issue или преподаватель."
             echo "proceed=0" >> "$GITHUB_OUTPUT"
             exit 0
@@ -188,4 +186,3 @@ jobs:
             echo "Финальная оценка — за преподавателем."
           } > qa/comment.md
           gh issue comment "$NUMBER" --body-file qa/comment.md
-          gh api -X POST "repos/$GH_REPO/issues/comments/$COMMENT_ID/reactions" -f content=rocket

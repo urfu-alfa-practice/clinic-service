@@ -55,7 +55,7 @@ jobs:
           fi
 
           count=$(gh api "repos/$GH_REPO/issues/$NUMBER/comments?per_page=100" \
-            --jq '[.[] | select(.user.login == "github-actions[bot]" and contains(.body, "<!-- qa-check -->"))] | length')
+            --jq '[.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- qa-check -->")))] | length')
           limit=$MAX_CHECKS
           if [ "$role" = "teacher" ]; then
             limit=$((count + 1))

@@ -24,8 +24,6 @@ jobs:
       GH_REPO: ${{ github.repository }}
       ACTOR: ${{ github.event.comment.user.login }}
       NUMBER: ${{ github.event.issue.number }}
-      MODEL: openai/gpt-4.1-mini
-      MODELS_URL: https://models.github.ai/inference/chat/completions
       MAX_CHECKS: '3'
 
     steps:
@@ -116,6 +114,10 @@ jobs:
 
       - name: Суждение модели
         if: steps.guard.outputs.proceed == '1'
+        env:
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
         run: |
           set -euo pipefail
           {
@@ -134,13 +136,19 @@ jobs:
             if [ -f qa/tests_diff.md ]; then head -c 20000 qa/tests_diff.md; fi
           } > qa/prompt.txt
 
+          if [ -z "${LLM_API_KEY:-}" ] || [ -z "${LLM_BASE_URL:-}" ] || [ -z "${LLM_MODEL:-}" ]; then
+            echo no > qa/ai_ok
+            echo "LLM не настроен: нужны vars.LLM_BASE_URL, vars.LLM_MODEL и secret LLM_API_KEY" >&2
+            exit 0
+          fi
+
           jq -n --rawfile rubric .github/qa-rubric.md \
                 --rawfile user qa/prompt.txt \
-                '{model: env.MODEL, messages: [{role: "system", content: $rubric}, {role: "user", content: $user}], temperature: 0.2, max_tokens: 1500}' \
+                '{model: env.LLM_MODEL, messages: [{role: "system", content: $rubric}, {role: "user", content: $user}], temperature: 0.2, max_tokens: 1500}' \
             > qa/payload.json
 
-          code=$(curl -sS -o qa/response.json -w '%{http_code}' -X POST "$MODELS_URL" \
-            -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" \
+          code=$(curl -sS -o qa/response.json -w '%{http_code}' -X POST "$LLM_BASE_URL" \
+            -H "Authorization: Bearer $LLM_API_KEY" -H "Content-Type: application/json" \
             --data @qa/payload.json || echo '000')
           if [ "$code" != "200" ]; then
             echo "models call failed: http $code" >&2

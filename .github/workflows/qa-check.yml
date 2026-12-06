@@ -1,0 +1,191 @@
+name: Проверка задания ботом
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  issues: write
+  pull-requests: read
+  actions: read
+  contents: read
+  reactions: write
+
+concurrency:
+  group: qa-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  qa-check:
+    if: contains(github.event.comment.body, '/qa-check') && github.event.comment.user.type != 'Bot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      ACTOR: ${{ github.event.comment.user.login }}
+      NUMBER: ${{ github.event.issue.number }}
+      MODEL: openai/gpt-4.1-mini
+      MODELS_URL: https://models.github.ai/inference/chat/completions
+      MAX_CHECKS: '3'
+
+    steps:
+      - name: Получить код
+        uses: actions/checkout@v7
+
+      - name: Права и лимит вызовов
+        id: guard
+        env:
+          AUTHOR: ${{ github.event.issue.user.login }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+          first=$(printf '%s\n' "$COMMENT_BODY" | head -n1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          if [ "$first" != "/qa-check" ]; then
+            echo "proceed=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          perm=$(gh api "repos/$GH_REPO/collaborators/$ACTOR/permission" --jq .permission)
+          role=student
+          if [ "$perm" = "admin" ] || [ "$perm" = "maintain" ] || [ "$perm" = "write" ]; then
+            role=teacher
+          elif [ "$ACTOR" != "$AUTHOR" ]; then
+            gh api -X POST "repos/$GH_REPO/issues/comments/$COMMENT_ID/reactions" -f content=minus_one
+            gh issue comment "$NUMBER" --body "Запустить \`/qa-check\` может автор issue или преподаватель."
+            echo "proceed=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          count=$(gh api "repos/$GH_REPO/issues/$NUMBER/comments?per_page=100" \
+            --jq '[.[] | select(.user.login == "github-actions[bot]" and contains(.body, "<!-- qa-check -->"))] | length')
+          limit=$MAX_CHECKS
+          if [ "$role" = "teacher" ]; then
+            limit=$((count + 1))
+          fi
+          if [ "$count" -ge "$limit" ]; then
+            gh issue comment "$NUMBER" --body "Лимит самопроверок исчерпан: $MAX_CHECKS запуска на issue. Дальше проверяет преподаватель — напишите в телеграм-канале."
+            echo "proceed=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "role=$role" >> "$GITHUB_OUTPUT"
+          echo "next=$((count + 1))" >> "$GITHUB_OUTPUT"
+          echo "proceed=1" >> "$GITHUB_OUTPUT"
+
+      - name: Собрать факты
+        if: steps.guard.outputs.proceed == '1'
+        env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          set -euo pipefail
+          mkdir -p qa
+          printf '%s' "$ISSUE_BODY" > qa/issue.md
+
+          {
+            prn=$(printf '%s' "$ISSUE_BODY" | grep -oE 'pull/[0-9]+' | head -n1 | cut -d/ -f2 || true)
+            if [ -z "${prn:-}" ]; then
+              echo "- PR: в issue нет ссылки на pull request"
+            else
+              echo "- PR: #$prn"
+              state=$(gh api "repos/$GH_REPO/pulls/$prn" --jq .state)
+              echo "- состояние PR: $state"
+              sha=$(gh api "repos/$GH_REPO/pulls/$prn" --jq .head.sha)
+              concl=$(gh api "repos/$GH_REPO/commits/$sha/check-runs" \
+                --jq '[.check_runs[] | select(.name == "Проверки")][0].conclusion // "не запускалась"')
+              echo "- CI «Проверки»: $concl"
+              files=$(gh api "repos/$GH_REPO/pulls/$prn/files?per_page=100" --jq '.[].filename')
+              forbidden=$(printf '%s\n' "$files" | grep -E '^e2e/(conftest|test_examples)\.py$' || true)
+              if [ -n "$forbidden" ]; then
+                echo "- изменены эталонные файлы: $forbidden"
+              else
+                echo "- эталонные файлы e2e не тронуты"
+              fi
+              gh api "repos/$GH_REPO/pulls/$prn/files?per_page=100" \
+                --jq '.[] | select(.filename | startswith("e2e/")) | "### \(.filename)\n\(.patch // "(патч недоступен)")"' \
+                > qa/tests_diff.md
+              sleeps=$(grep -c 'time\.sleep' qa/tests_diff.md || true)
+              echo "- time.sleep в новых тестах: $sleeps"
+              for tc in TC-1 TC-2 TC-3 TC-4; do
+                hits=$(grep -c "$tc" qa/tests_diff.md || true)
+                echo "- $tc упоминается в тестах: $hits"
+              done
+            fi
+          } > qa/facts.md
+
+          python3 .github/scripts/qa_collect.py qa/issue.md > qa/cases.md
+
+      - name: Суждение модели
+        if: steps.guard.outputs.proceed == '1'
+        run: |
+          set -euo pipefail
+          {
+            cat .github/qa-rubric.md
+            echo
+            echo "## Факты механической проверки"
+            cat qa/facts.md
+            echo
+            echo "## Заполнение кейсов"
+            cat qa/cases.md
+            echo
+            echo "## Текст issue"
+            head -c 12000 qa/issue.md
+            echo
+            echo "## Дифф тестов студента"
+            if [ -f qa/tests_diff.md ]; then head -c 20000 qa/tests_diff.md; fi
+          } > qa/prompt.txt
+
+          jq -n --rawfile rubric .github/qa-rubric.md \
+                --rawfile user qa/prompt.txt \
+                '{model: env.MODEL, messages: [{role: "system", content: $rubric}, {role: "user", content: $user}], temperature: 0.2, max_tokens: 1500}' \
+            > qa/payload.json
+
+          code=$(curl -sS -o qa/response.json -w '%{http_code}' -X POST "$MODELS_URL" \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" \
+            --data @qa/payload.json || echo '000')
+          if [ "$code" != "200" ]; then
+            echo "models call failed: http $code" >&2
+            head -c 500 qa/response.json >&2 || true
+            echo no > qa/ai_ok
+            exit 0
+          fi
+          jq -r '.choices[0].message.content // empty' qa/response.json > qa/ai.md
+          if [ ! -s qa/ai.md ]; then
+            echo no > qa/ai_ok
+          fi
+
+      - name: Опубликовать результат
+        if: steps.guard.outputs.proceed == '1'
+        env:
+          ROLE: ${{ steps.guard.outputs.role }}
+          NEXT: ${{ steps.guard.outputs.next }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+        run: |
+          set -euo pipefail
+          {
+            echo "<!-- qa-check -->"
+            echo "## 🤖 Автоматическая проверка задания 2"
+            if [ "$ROLE" = "teacher" ]; then
+              echo "Запущена @$ACTOR (проверка преподавателем)."
+            else
+              echo "Самопроверка автора · запуск $NEXT из $MAX_CHECKS."
+            fi
+            echo
+            cat qa/facts.md
+            echo
+            echo "## Заполнение кейсов"
+            cat qa/cases.md
+            if [ -f qa/ai_ok ] && [ "$(cat qa/ai_ok)" = "no" ]; then
+              echo
+              echo "_(Суждение модели сейчас недоступно — подробности в логе Actions, попробуйте позже.)_"
+            else
+              echo
+              echo "## Суждение модели по кейсам"
+              cat qa/ai.md
+            fi
+            echo
+            echo "Финальная оценка — за преподавателем."
+          } > qa/comment.md
+          gh issue comment "$NUMBER" --body-file qa/comment.md
+          gh api -X POST "repos/$GH_REPO/issues/comments/$COMMENT_ID/reactions" -f content=rocket

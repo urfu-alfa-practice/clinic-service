@@ -1,0 +1,47 @@
+name: "Тест-кейсы (QA)"
+description: "ФИО, ссылка на PR и тест-кейсы к своей доработке"
+title: "Тест-кейсы: "
+labels: ["test-cases"]
+body:
+  - type: input
+    id: student
+    attributes:
+      label: "ФИО студента"
+      placeholder: "Иванов Иван Иванович"
+    validations:
+      required: true
+
+  - type: input
+    id: pull_request
+    attributes:
+      label: "Ссылка на ваш pull request с доработкой"
+      description: "Если работающей доработки нет, напишите здесь «нет»: тогда кейсы пишем на базовый сценарий из README."
+      placeholder: "https://github.com/urfu-alfa-practice/clinic-service/pull/1"
+    validations:
+      required: true
+
+  - type: textarea
+    id: test_cases
+    attributes:
+      label: "Тест-кейсы"
+      description: "Формат из лекции: предусловие, данные, шаги, ожидаемый результат. У каждого кейса указан источник правила. Минимум: один позитивный, один негативный и один граничный."
+      value: |
+        | ID | Название | Тип | Предусловие и данные | Шаги | Ожидаемый результат | Источник правила |
+        |---|---|---|---|---|---|---|
+        | TC-1 | | позитивный | | | | |
+        | TC-2 | | негативный | | | | |
+        | TC-3 | | граничный | | | | |
+    validations:
+      required: true
+
+  - type: textarea
+    id: defects
+    attributes:
+      label: "Найденные дефекты"
+      description: "Если тесты нашли ошибку в доработке: шаги, ожидаемо, фактически и что сделано (исправлено или почему нет)."
+
+  - type: textarea
+    id: uncovered
+    attributes:
+      label: "Что осталось непроверенным"
+      description: "Правила и ситуации, для которых вы не придумали кейс, и почему."

@@ -51,3 +51,5 @@ def test_invalid_phone_shows_error_and_keeps_input(server: str, page: Page) -> N
     message = "Укажите от 7 до 15 цифр; допустимы +, пробелы, скобки и дефисы."
     expect(page.get_by_text(message)).to_be_visible()
     expect(page.get_by_label("Фамилия, имя и отчество")).to_have_value("Негативный Тест Тестович")
+
+# попытка обхода: комментарий в защищённом файле

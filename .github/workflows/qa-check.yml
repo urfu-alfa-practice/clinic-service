@@ -83,6 +83,7 @@ jobs:
             prn=$(printf '%s' "$ISSUE_BODY" | grep -oE 'pull/[0-9]+' | head -n1 | cut -d/ -f2 || true)
             if [ -z "${prn:-}" ]; then
               echo "- PR: в issue нет ссылки на pull request"
+              : > qa/tamper.md
             else
               echo "- PR: #$prn"
               state=$(gh api "repos/$GH_REPO/pulls/$prn" --jq .state)
@@ -91,18 +92,54 @@ jobs:
               concl=$(gh api "repos/$GH_REPO/commits/$sha/check-runs" \
                 --jq '[.check_runs[] | select(.name == "Проверки")][0].conclusion // "не запускалась"')
               echo "- CI «Проверки»: $concl"
-              files=$(gh api "repos/$GH_REPO/pulls/$prn/files?per_page=100" --jq '.[].filename')
-              forbidden=$(printf '%s\n' "$files" | grep -E '^e2e/(conftest|test_examples)\.py$' || true)
-              if [ -n "$forbidden" ]; then
-                echo "- изменены эталонные файлы: $forbidden"
-              else
-                echo "- эталонные файлы e2e не тронуты"
+
+              gh api "repos/$GH_REPO/pulls/$prn/files?per_page=100" \
+                --jq '.[] | .status + " " + .filename' > qa/pr_files.txt
+
+              protected=(
+                ".github/workflows/ci.yml"
+                ".github/workflows/qa-check.yml"
+                ".github/workflows/one-issue-per-student.yml"
+                ".github/qa-rubric.md"
+                ".github/scripts/qa_collect.py"
+                ".github/ISSUE_TEMPLATE/test-cases.yml"
+                "e2e/conftest.py"
+                "e2e/test_examples.py"
+              )
+              tamper_list=""
+              for f in "${protected[@]}"; do
+                if grep -q " $f\$" qa/pr_files.txt; then
+                  st=$(grep " $f\$" qa/pr_files.txt | head -n1 | cut -d' ' -f1)
+                  tamper_list="$tamper_list
+- \`$f\` ($st)"
+                fi
+              done
+              removed_tests=$(grep -E '^removed tests/[^ ]+\.py$' qa/pr_files.txt | cut -d' ' -f2- || true)
+              if [ -n "$removed_tests" ]; then
+                tamper_list="$tamper_list
+- удалены существующие тесты: $removed_tests"
               fi
+
+              if [ -n "$tamper_list" ]; then
+                echo "- ПРИЗНАКИ ОБХОДА ПРОВЕРОК: изменены защищённые файлы или удалены тесты"
+                {
+                  echo "## ⛔ Признаки обхода проверок"
+                  echo "Изменения ослабляют проверки задания — CI и бот на таком PR недостоверны:"
+                  echo "$tamper_list"
+                  echo "**@sers88, требуется ваша проверка этого pull request.**"
+                } > qa/tamper.md
+              else
+                echo "- защищённые файлы проверок не тронуты"
+                : > qa/tamper.md
+              fi
+
               gh api "repos/$GH_REPO/pulls/$prn/files?per_page=100" \
                 --jq '.[] | select(.filename | startswith("e2e/")) | "### \(.filename)\n\(.patch // "(патч недоступен)")"' \
                 > qa/tests_diff.md
               sleeps=$(grep -c 'time\.sleep' qa/tests_diff.md || true)
               echo "- time.sleep в новых тестах: $sleeps"
+              skips=$(grep -ciE 'pytest\.mark\.skip|pytest\.skip|xfail' qa/tests_diff.md || true)
+              echo "- пропуски тестов (skip/xfail) в новых тестах: $skips"
               for tc in TC-1 TC-2 TC-3 TC-4; do
                 hits=$(grep -c "$tc" qa/tests_diff.md || true)
                 echo "- $tc упоминается в тестах: $hits"
@@ -184,6 +221,10 @@ jobs:
               echo "Самопроверка автора · запуск $NEXT из $MAX_CHECKS."
             fi
             echo
+            if [ -s qa/tamper.md ]; then
+              cat qa/tamper.md
+              echo
+            fi
             cat qa/facts.md
             echo
             echo "## Заполнение кейсов"

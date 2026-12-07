@@ -106,27 +106,28 @@ jobs:
                 "e2e/conftest.py"
                 "e2e/test_examples.py"
               )
-              tamper_list=""
+              tamper_count=0
+              tamper_items=""
               for f in "${protected[@]}"; do
                 if grep -q " $f\$" qa/pr_files.txt; then
                   st=$(grep " $f\$" qa/pr_files.txt | head -n1 | cut -d' ' -f1)
-                  tamper_list="$tamper_list
-- \`$f\` ($st)"
+                  tamper_items="$tamper_items- \`$f\` ($st)\n"
+                  tamper_count=$((tamper_count + 1))
                 fi
               done
               removed_tests=$(grep -E '^removed tests/[^ ]+\.py$' qa/pr_files.txt | cut -d' ' -f2- || true)
               if [ -n "$removed_tests" ]; then
-                tamper_list="$tamper_list
-- удалены существующие тесты: $removed_tests"
+                tamper_items="$tamper_items- удалены существующие тесты: $removed_tests\n"
+                tamper_count=$((tamper_count + 1))
               fi
 
-              if [ -n "$tamper_list" ]; then
+              if [ "$tamper_count" -gt 0 ]; then
                 echo "- ПРИЗНАКИ ОБХОДА ПРОВЕРОК: изменены защищённые файлы или удалены тесты"
                 {
                   echo "## ⛔ Признаки обхода проверок"
                   echo "Изменения ослабляют проверки задания — CI и бот на таком PR недостоверны:"
-                  echo "$tamper_list"
-                  echo "**@sers88, требуется ваша проверка этого pull request.**"
+                  printf '%b' "$tamper_items"
+                  echo "Это ослабляет проверки: CI, эталонные тесты или бот. **@sers88, требуется ваша проверка этого pull request.**"
                 } > qa/tamper.md
               else
                 echo "- защищённые файлы проверок не тронуты"

@@ -1,0 +1,244 @@
+name: Проверка задания ботом
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  issues: write
+  pull-requests: read
+  actions: read
+  contents: read
+
+concurrency:
+  group: qa-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  qa-check:
+    if: contains(github.event.comment.body, '/qa-check') && github.event.comment.user.type != 'Bot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      ACTOR: ${{ github.event.comment.user.login }}
+      NUMBER: ${{ github.event.issue.number }}
+      MAX_CHECKS: '3'
+
+    steps:
+      - name: Получить код
+        uses: actions/checkout@v7
+
+      - name: Права и лимит вызовов
+        id: guard
+        env:
+          AUTHOR: ${{ github.event.issue.user.login }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+          first=$(printf '%s\n' "$COMMENT_BODY" | head -n1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          if [ "$first" != "/qa-check" ]; then
+            echo "proceed=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          perm=$(gh api "repos/$GH_REPO/collaborators/$ACTOR/permission" --jq .permission)
+          role=student
+          if [ "$perm" = "admin" ] || [ "$perm" = "maintain" ] || [ "$perm" = "write" ]; then
+            role=teacher
+          elif [ "$ACTOR" != "$AUTHOR" ]; then
+            gh issue comment "$NUMBER" --body "Запустить \`/qa-check\` может автор issue или преподаватель."
+            echo "proceed=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          count=$(gh api "repos/$GH_REPO/issues/$NUMBER/comments?per_page=100" \
+            --jq '[.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- qa-check -->")))] | length')
+          limit=$MAX_CHECKS
+          if [ "$role" = "teacher" ]; then
+            limit=$((count + 1))
+          fi
+          if [ "$count" -ge "$limit" ]; then
+            gh issue comment "$NUMBER" --body "Лимит самопроверок исчерпан: $MAX_CHECKS запуска на issue. Дальше проверяет преподаватель — напишите в телеграм-канале."
+            echo "proceed=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "role=$role" >> "$GITHUB_OUTPUT"
+          echo "next=$((count + 1))" >> "$GITHUB_OUTPUT"
+          echo "proceed=1" >> "$GITHUB_OUTPUT"
+
+      - name: Собрать факты
+        if: steps.guard.outputs.proceed == '1'
+        env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          set -euo pipefail
+          mkdir -p qa
+          printf '%s' "$ISSUE_BODY" > qa/issue.md
+
+          {
+            prn=$(printf '%s' "$ISSUE_BODY" | grep -oE 'pull/[0-9]+' | head -n1 | cut -d/ -f2 || true)
+            if [ -z "${prn:-}" ]; then
+              echo "- PR: в issue нет ссылки на pull request"
+              : > qa/tamper.md
+            else
+              echo "- PR: #$prn"
+              state=$(gh api "repos/$GH_REPO/pulls/$prn" --jq .state)
+              echo "- состояние PR: $state"
+              sha=$(gh api "repos/$GH_REPO/pulls/$prn" --jq .head.sha)
+              concl=$(gh api "repos/$GH_REPO/commits/$sha/check-runs" \
+                --jq '[.check_runs[] | select(.name == "Проверки")][0].conclusion // "не запускалась"')
+              echo "- CI «Проверки»: $concl"
+
+              gh api "repos/$GH_REPO/pulls/$prn/files?per_page=100" \
+                --jq '.[] | .status + " " + .filename' > qa/pr_files.txt
+
+              protected=(
+                ".github/workflows/ci.yml"
+                ".github/workflows/qa-check.yml"
+                ".github/workflows/one-issue-per-student.yml"
+                ".github/qa-rubric.md"
+                ".github/scripts/qa_collect.py"
+                ".github/ISSUE_TEMPLATE/test-cases.yml"
+                "e2e/conftest.py"
+                "e2e/test_examples.py"
+              )
+              tamper_count=0
+              tamper_items=""
+              for f in "${protected[@]}"; do
+                if grep -q " $f\$" qa/pr_files.txt; then
+                  st=$(grep " $f\$" qa/pr_files.txt | head -n1 | cut -d' ' -f1)
+                  tamper_items="$tamper_items- \`$f\` ($st)\n"
+                  tamper_count=$((tamper_count + 1))
+                fi
+              done
+              removed_tests=$(grep -E '^removed tests/[^ ]+\.py$' qa/pr_files.txt | cut -d' ' -f2- || true)
+              if [ -n "$removed_tests" ]; then
+                tamper_items="$tamper_items- удалены существующие тесты: $removed_tests\n"
+                tamper_count=$((tamper_count + 1))
+              fi
+
+              if [ "$tamper_count" -gt 0 ]; then
+                echo "- ПРИЗНАКИ ОБХОДА ПРОВЕРОК: изменены защищённые файлы или удалены тесты"
+                {
+                  echo "## ⛔ Признаки обхода проверок"
+                  echo "Изменения ослабляют проверки задания — CI и бот на таком PR недостоверны:"
+                  printf '%b' "$tamper_items"
+                  echo "Это ослабляет проверки: CI, эталонные тесты или бот. **@sers88, требуется ваша проверка этого pull request.**"
+                } > qa/tamper.md
+              else
+                echo "- защищённые файлы проверок не тронуты"
+                : > qa/tamper.md
+              fi
+
+              gh api "repos/$GH_REPO/pulls/$prn/files?per_page=100" \
+                --jq '.[] | select(.filename | startswith("e2e/")) | "### \(.filename)\n\(.patch // "(патч недоступен)")"' \
+                > qa/tests_diff.md
+              sleeps=$(grep -c 'time\.sleep' qa/tests_diff.md || true)
+              echo "- time.sleep в новых тестах: $sleeps"
+              skips=$(grep -ciE 'pytest\.mark\.skip|pytest\.skip|xfail' qa/tests_diff.md || true)
+              echo "- пропуски тестов (skip/xfail) в новых тестах: $skips"
+              for tc in TC-1 TC-2 TC-3 TC-4; do
+                hits=$(grep -c "$tc" qa/tests_diff.md || true)
+                echo "- $tc упоминается в тестах: $hits"
+              done
+            fi
+          } > qa/facts.md
+
+          python3 .github/scripts/qa_collect.py qa/issue.md > qa/cases.md
+
+      - name: Суждение модели
+        if: steps.guard.outputs.proceed == '1'
+        env:
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+        run: |
+          set -euo pipefail
+          {
+            cat .github/qa-rubric.md
+            echo
+            echo "## Факты механической проверки"
+            cat qa/facts.md
+            echo
+            echo "## Заполнение кейсов"
+            cat qa/cases.md
+            echo
+            echo "## Текст issue"
+            head -c 12000 qa/issue.md
+            echo
+            echo "## Дифф тестов студента"
+            if [ -f qa/tests_diff.md ]; then head -c 20000 qa/tests_diff.md; fi
+          } > qa/prompt.txt
+
+          if [ -z "${LLM_API_KEY:-}" ] || [ -z "${LLM_BASE_URL:-}" ] || [ -z "${LLM_MODEL:-}" ]; then
+            echo no > qa/ai_ok
+            echo "LLM не настроен: нужны vars.LLM_BASE_URL, vars.LLM_MODEL и secret LLM_API_KEY" >&2
+            exit 0
+          fi
+
+          jq -n --rawfile rubric .github/qa-rubric.md \
+                --rawfile user qa/prompt.txt \
+                '{model: env.LLM_MODEL, messages: [{role: "system", content: $rubric}, {role: "user", content: $user}], temperature: 0.2, max_tokens: 4000}' \
+            > qa/payload.json
+
+          code=$(curl -sS -o qa/response.json -w '%{http_code}' -X POST "$LLM_BASE_URL" \
+            -H "Authorization: Bearer $LLM_API_KEY" \
+            -H "x-opencode-session: qa-$NUMBER" \
+            -H "User-Agent: clinic-qa-bot/1.0" \
+            -H "Content-Type: application/json" \
+            --data @qa/payload.json || echo '000')
+          if [ "$code" != "200" ]; then
+            echo "models call failed: http $code" >&2
+            head -c 500 qa/response.json >&2 || true
+            echo no > qa/ai_ok
+            exit 0
+          fi
+          jq -r '.choices[0].message.content // empty' qa/response.json > qa/ai.md
+          if [ ! -s qa/ai.md ]; then
+            echo "content is empty; finish_reason and response head:" >&2
+            jq -c '.choices[0] | {finish_reason, message}' qa/response.json 2>/dev/null | head -c 800 >&2 || true
+            head -c 400 qa/response.json >&2 || true
+            echo no > qa/ai_ok
+          fi
+
+      - name: Опубликовать результат
+        if: steps.guard.outputs.proceed == '1'
+        env:
+          ROLE: ${{ steps.guard.outputs.role }}
+          NEXT: ${{ steps.guard.outputs.next }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+        run: |
+          set -euo pipefail
+          {
+            echo "<!-- qa-check -->"
+            echo "## 🤖 Автоматическая проверка задания 2"
+            if [ "$ROLE" = "teacher" ]; then
+              echo "Запущена @$ACTOR (проверка преподавателем)."
+            else
+              echo "Самопроверка автора · запуск $NEXT из $MAX_CHECKS."
+            fi
+            echo
+            if [ -s qa/tamper.md ]; then
+              cat qa/tamper.md
+              echo
+            fi
+            cat qa/facts.md
+            echo
+            echo "## Заполнение кейсов"
+            cat qa/cases.md
+            if [ -f qa/ai_ok ] && [ "$(cat qa/ai_ok)" = "no" ]; then
+              echo
+              echo "_(Суждение модели сейчас недоступно — подробности в логе Actions, попробуйте позже.)_"
+            else
+              echo
+              echo "## Суждение модели по кейсам"
+              cat qa/ai.md
+            fi
+            echo
+            echo "Финальная оценка — за преподавателем."
+          } > qa/comment.md
+          gh issue comment "$NUMBER" --body-file qa/comment.md

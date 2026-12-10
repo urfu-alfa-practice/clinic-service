@@ -9,7 +9,14 @@ from fastapi.testclient import TestClient
 
 from app.errors import ConflictError
 from app.main import create_app
-from app.models import LOCAL_TIMEZONE, AppointmentCreate, PatientCreate, VisitComplete, local_today
+from app.models import (
+    LOCAL_TIMEZONE,
+    AppointmentCreate,
+    PatientCreate,
+    ScheduleCreate,
+    VisitComplete,
+    local_today,
+)
 from app.repository import ClinicRepository, timestamp
 
 
@@ -45,6 +52,30 @@ def test_concurrent_overlapping_bookings_for_one_patient(repository: ClinicRepos
         results = list(pool.map(book, (1, 2)))
     assert sorted(results) == ["booked", "conflict"]
     assert len(repository.list_appointments()) == 1
+
+
+def test_concurrent_schedule_creation_is_atomic(repository: ClinicRepository) -> None:
+    barrier = Barrier(2)
+    data = ScheduleCreate(
+        clinic_id=1,
+        doctor_id=1,
+        date=local_today() + timedelta(days=14),
+        work_start=time(9),
+        work_end=time(11),
+    )
+
+    def create() -> str:
+        barrier.wait(timeout=5)
+        try:
+            repository.create_schedule(data)
+        except ConflictError:
+            return "conflict"
+        return "created"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: create(), range(2)))
+    assert sorted(results) == ["conflict", "created"]
+    assert len(repository.list_slots(1, data.date)) == 4
 
 
 def test_cancellation_releases_patient_time(repository: ClinicRepository) -> None:

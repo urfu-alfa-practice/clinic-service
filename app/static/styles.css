@@ -139,7 +139,7 @@ dd a { color: var(--accent); }
 @media (max-width: 760px) {
   .container { padding-left: 20px; padding-right: 20px; }
   .header-inner { padding: 15px 20px 0; flex-wrap: wrap; gap: 12px; }
-  nav { width: 100%; gap: 25px; min-height: 45px; }
+  nav { width: 100%; gap: 20px; min-height: 45px; flex-wrap: wrap; }
   main { padding-top: 30px; }
   .page-heading { align-items: flex-start; flex-direction: column; gap: 18px; }
   .toolbar { flex-wrap: wrap; }

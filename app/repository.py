@@ -6,9 +6,10 @@ from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
-from app.errors import ConflictError, NotFoundError
+from app.errors import ConflictError, NotFoundError, ScheduleValidationError
 from app.models import (
     LOCAL_TIMEZONE,
+    SLOT_MINUTES,
     Appointment,
     AppointmentCreate,
     AppointmentStatus,
@@ -17,10 +18,13 @@ from app.models import (
     LabResult,
     Patient,
     PatientCreate,
+    ScheduleCreate,
     Slot,
     VisitComplete,
     local_today,
 )
+
+SLOT_DURATION = timedelta(minutes=SLOT_MINUTES)
 
 SLOT_SELECT = """
     SELECT s.id, s.doctor_id, d.full_name AS doctor_name, d.specialty,
@@ -103,6 +107,33 @@ def timestamp(value: datetime) -> str:
     return value.astimezone(UTC).isoformat(timespec="seconds")
 
 
+def slot_starts(
+    work_start: datetime,
+    work_end: datetime,
+    break_start: datetime | None,
+    break_end: datetime | None,
+) -> Iterator[datetime]:
+    """Только полные получасовые слоты; перерыв исключается из рабочего интервала."""
+    cursor = work_start
+    while cursor + SLOT_DURATION <= work_end:
+        slot_end = cursor + SLOT_DURATION
+        if (
+            break_start is None
+            or break_end is None
+            or slot_end <= break_start
+            or cursor >= break_end
+        ):
+            yield cursor
+        cursor = slot_end
+
+
+def local_interval(starts_at: str, ends_at: str) -> str:
+    """Время существующего слота для сообщения об ошибке — по МСК."""
+    start = datetime.fromisoformat(starts_at).astimezone(LOCAL_TIMEZONE)
+    end = datetime.fromisoformat(ends_at).astimezone(LOCAL_TIMEZONE)
+    return f"{start:%H:%M}–{end:%H:%M}"
+
+
 class ClinicRepository:
     def __init__(self, database_path: Path) -> None:
         self.database_path = database_path
@@ -166,6 +197,57 @@ class ClinicRepository:
         if row is None:
             raise NotFoundError("Время приёма не найдено.")
         return Slot.model_validate(dict(row))
+
+    def create_schedule(self, data: ScheduleCreate) -> list[Slot]:
+        work_start = datetime.combine(data.day, data.work_start, LOCAL_TIMEZONE)
+        work_end = datetime.combine(data.day, data.work_end, LOCAL_TIMEZONE)
+        break_start = (
+            datetime.combine(data.day, data.break_start, LOCAL_TIMEZONE)
+            if data.break_start is not None
+            else None
+        )
+        break_end = (
+            datetime.combine(data.day, data.break_end, LOCAL_TIMEZONE)
+            if data.break_end is not None
+            else None
+        )
+        starts = list(slot_starts(work_start, work_end, break_start, break_end))
+        if not starts:
+            raise ScheduleValidationError(
+                "В выбранном интервале не осталось времени для приёма: перерыв занимает всё время."
+            )
+        with self._connect() as connection:
+            # Проверка и вставка под одной блокировкой: параллельные запросы не создадут пересечение.
+            connection.execute("BEGIN IMMEDIATE")
+            if (
+                connection.execute(
+                    "SELECT 1 FROM doctors WHERE id = ? AND clinic_id = ?",
+                    (data.doctor_id, data.clinic_id),
+                ).fetchone()
+                is None
+            ):
+                raise ScheduleValidationError("Выбранный врач не работает в этой поликлинике.")
+            conflict = connection.execute(
+                """
+                SELECT starts_at, ends_at FROM slots
+                WHERE doctor_id = ? AND starts_at < ? AND ends_at > ?
+                ORDER BY starts_at LIMIT 1
+                """,
+                (data.doctor_id, timestamp(work_end), timestamp(work_start)),
+            ).fetchone()
+            if conflict is not None:
+                raise ConflictError(
+                    "У врача уже есть расписание на пересекающееся время: "
+                    f"{local_interval(conflict['starts_at'], conflict['ends_at'])}."
+                )
+            connection.executemany(
+                "INSERT INTO slots (doctor_id, starts_at, ends_at) VALUES (?, ?, ?)",
+                [
+                    (data.doctor_id, timestamp(start), timestamp(start + SLOT_DURATION))
+                    for start in starts
+                ],
+            )
+        return self.list_slots(data.clinic_id, data.day)
 
     def list_patients(self) -> list[Patient]:
         with self._connect() as connection:

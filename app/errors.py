@@ -7,3 +7,7 @@ class NotFoundError(LookupError):
 
 class ConflictError(ValueError):
     """Операция противоречит текущему состоянию данных."""
+
+
+class ScheduleValidationError(ValueError):
+    """Параметры расписания несовместимы с выбранным врачом или интервалом."""

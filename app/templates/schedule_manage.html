@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block title %}Управление расписанием{% endblock %}
+{% block content %}
+<a class="back-link" href="/">← Расписание</a>
+<div class="page-heading">
+  <div>
+    <h1>Управление расписанием</h1>
+    <p class="subtitle">Добавьте рабочее время врача. Запись делится на получасовые слоты.</p>
+  </div>
+</div>
+{% if clinics %}
+<form class="toolbar panel" action="/schedule/manage" method="get">
+  <div class="field clinic-field">
+    <label for="filter-clinic_id">Поликлиника</label>
+    <select id="filter-clinic_id" name="clinic_id">
+      {% for item in clinics %}<option value="{{ item.id }}" {% if clinic and item.id == clinic.id %}selected{% endif %}>{{ item.name }} · {{ item.address }}</option>{% endfor %}
+    </select>
+  </div>
+  <button class="button button-secondary" type="submit">Показать врачей</button>
+</form>
+{% if errors and not clinic %}
+<div class="alert alert-error" role="alert">{{ errors.get('form') or errors.get('clinic_id') or 'Выберите поликлинику из списка.' }}</div>
+{% endif %}
+{% if clinic %}
+  {% if doctors %}
+  <div class="detail-layout">
+    <form class="panel form-panel" action="/schedule/manage" method="post">
+      {% if errors.get('form') %}
+      <div class="alert alert-error" role="alert">{{ errors.form }}</div>
+      {% elif errors %}
+      <div class="alert alert-error" role="alert">Проверьте отмеченные поля. Введённые данные сохранены в форме.</div>
+      {% endif %}
+      <input type="hidden" name="clinic_id" value="{{ clinic.id }}">
+      <div class="field">
+        <label for="doctor_id">Врач <span class="required">*</span></label>
+        <select id="doctor_id" name="doctor_id" required {% if errors.get('doctor_id') %}aria-invalid="true" aria-describedby="doctor_id-error"{% endif %}>
+          <option value="" {% if not values.get('doctor_id') %}selected{% endif %} disabled>Выберите врача</option>
+          {% for item in doctors %}<option value="{{ item.id }}" {% if values.get('doctor_id') == item.id|string %}selected{% endif %}>{{ item.full_name }} · {{ item.specialty }}</option>{% endfor %}
+        </select>
+        {% if errors.get('doctor_id') %}<p class="field-error" id="doctor_id-error">{{ errors.doctor_id }}</p>{% endif %}
+      </div>
+      <div class="field">
+        <label for="day">Дата <span class="required">*</span></label>
+        <input id="day" name="day" type="date" value="{{ values.get('day', '') }}" required {% if errors.get('day') %}aria-invalid="true" aria-describedby="day-error"{% endif %}>
+        {% if errors.get('day') %}<p class="field-error" id="day-error">{{ errors.day }}</p>{% endif %}
+      </div>
+      <div class="form-row">
+        <div class="field">
+          <label for="work_start">Начало работы <span class="required">*</span></label>
+          <input id="work_start" name="work_start" type="time" step="1800" value="{{ values.get('work_start', '') }}" required {% if errors.get('work_start') %}aria-invalid="true" aria-describedby="work_start-error"{% endif %}>
+          {% if errors.get('work_start') %}<p class="field-error" id="work_start-error">{{ errors.work_start }}</p>{% endif %}
+        </div>
+        <div class="field">
+          <label for="work_end">Окончание работы <span class="required">*</span></label>
+          <input id="work_end" name="work_end" type="time" step="1800" value="{{ values.get('work_end', '') }}" required {% if errors.get('work_end') %}aria-invalid="true" aria-describedby="work_end-error"{% endif %}>
+          {% if errors.get('work_end') %}<p class="field-error" id="work_end-error">{{ errors.work_end }}</p>{% endif %}
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="field">
+          <label for="break_start">Начало перерыва <span class="optional">необязательно</span></label>
+          <input id="break_start" name="break_start" type="time" step="1800" value="{{ values.get('break_start', '') }}" {% if errors.get('break_start') %}aria-invalid="true" aria-describedby="break_start-error"{% endif %}>
+          {% if errors.get('break_start') %}<p class="field-error" id="break_start-error">{{ errors.break_start }}</p>{% endif %}
+        </div>
+        <div class="field">
+          <label for="break_end">Окончание перерыва <span class="optional">необязательно</span></label>
+          <input id="break_end" name="break_end" type="time" step="1800" value="{{ values.get('break_end', '') }}" {% if errors.get('break_end') %}aria-invalid="true" aria-describedby="break_end-error"{% endif %}>
+          {% if errors.get('break_end') %}<p class="field-error" id="break_end-error">{{ errors.break_end }}</p>{% endif %}
+        </div>
+      </div>
+      <div class="form-actions">
+        <button class="button button-primary" type="submit">Создать слоты</button>
+        <a class="button button-secondary" href="/">Отмена</a>
+      </div>
+    </form>
+    <aside class="help-panel">
+      <p>Интервал и перерыв должны быть кратны 30 минутам: например, 09:00 или 09:30.</p>
+      <p>Перерыв необязателен. Укажите обе границы или оставьте оба поля пустыми.</p>
+      <p>Существующие слоты и записи пациентов не изменяются. Пересечение с уже созданным расписанием врача будет отклонено.</p>
+    </aside>
+  </div>
+  {% else %}
+  <section class="panel empty-state"><span class="empty-mark" aria-hidden="true">+</span><h2>В поликлинике нет врачей</h2><p>Выберите другую поликлинику.</p></section>
+  {% endif %}
+{% endif %}
+{% else %}
+<section class="panel empty-state"><span class="empty-mark" aria-hidden="true">+</span><h2>Поликлиники не найдены</h2><p>Для знакомства с сервисом запустите приложение с параметром <code>--demo</code> на пустой базе.</p></section>
+{% endif %}
+{% endblock %}

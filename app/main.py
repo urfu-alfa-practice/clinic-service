@@ -14,7 +14,7 @@ from starlette.exceptions import HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api import create_api_router
-from app.errors import ConflictError, NotFoundError
+from app.errors import ConflictError, NotFoundError, ScheduleValidationError
 from app.repository import ClinicRepository
 from app.web import create_web_router
 
@@ -70,6 +70,12 @@ def create_app(database_path: Path | None = None, *, demo: bool = False) -> Fast
     @app.exception_handler(ConflictError)
     async def conflict(request: Request, error: ConflictError) -> Response:
         return error_response(request, 409, str(error))
+
+    @app.exception_handler(ScheduleValidationError)
+    async def schedule_validation_error(
+        request: Request, error: ScheduleValidationError
+    ) -> Response:
+        return error_response(request, 422, str(error))
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, error: RequestValidationError) -> Response:

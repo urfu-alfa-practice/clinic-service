@@ -9,6 +9,7 @@ from pathlib import Path
 from app.errors import ConflictError, NotFoundError
 from app.models import (
     LOCAL_TIMEZONE,
+    SLOT_DURATION,
     Appointment,
     AppointmentCreate,
     AppointmentStatus,
@@ -17,6 +18,7 @@ from app.models import (
     LabResult,
     Patient,
     PatientCreate,
+    ScheduleCreate,
     Slot,
     VisitComplete,
     local_today,
@@ -94,7 +96,13 @@ SCHEMA = """
         received_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS lab_results_by_patient ON lab_results (patient_id);
-    PRAGMA user_version = 1;
+    CREATE TABLE IF NOT EXISTS work_intervals (
+        doctor_id INTEGER NOT NULL REFERENCES doctors(id),
+        starts_at TEXT NOT NULL,
+        ends_at TEXT NOT NULL CHECK (ends_at > starts_at),
+        PRIMARY KEY (doctor_id, starts_at)
+    );
+    PRAGMA user_version = 2;
 """
 
 
@@ -121,9 +129,9 @@ class ClinicRepository:
     def initialize(self) -> None:
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
-            if connection.execute("PRAGMA user_version").fetchone()[0] > 1:
+            if connection.execute("PRAGMA user_version").fetchone()[0] > 2:
                 raise RuntimeError("Эта база создана более новой версией приложения.")
-            connection.executescript(SCHEMA)
+            connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
 
     def list_clinics(self) -> list[Clinic]:
         with self._connect() as connection:
@@ -166,6 +174,57 @@ class ClinicRepository:
         if row is None:
             raise NotFoundError("Время приёма не найдено.")
         return Slot.model_validate(dict(row))
+
+    def create_schedule(self, data: ScheduleCreate) -> None:
+        start, end = data.at(data.work_start), data.at(data.work_end)
+        periods = [(start, end)]
+        if data.break_start is not None and data.break_end is not None:
+            periods = [(start, data.at(data.break_start)), (data.at(data.break_end), end)]
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if start <= datetime.now(UTC):
+                raise ConflictError("Начало рабочего интервала должно быть в будущем.")
+            if (
+                connection.execute(
+                    "SELECT 1 FROM doctors WHERE id = ? AND clinic_id = ?",
+                    (data.doctor_id, data.clinic_id),
+                ).fetchone()
+                is None
+            ):
+                raise NotFoundError("Выберите врача указанной поликлиники.")
+            interval = {
+                "doctor_id": data.doctor_id,
+                "starts_at": timestamp(start),
+                "ends_at": timestamp(end),
+            }
+            overlap = connection.execute(
+                """
+                SELECT 1 FROM work_intervals
+                WHERE doctor_id = :doctor_id AND starts_at < :ends_at AND ends_at > :starts_at
+                UNION ALL
+                SELECT 1 FROM slots
+                WHERE doctor_id = :doctor_id AND starts_at < :ends_at AND ends_at > :starts_at
+                LIMIT 1
+                """,
+                interval,
+            ).fetchone()
+            if overlap:
+                raise ConflictError("Рабочий интервал пересекается с расписанием этого врача.")
+            connection.execute(
+                "INSERT INTO work_intervals (doctor_id, starts_at, ends_at)"
+                " VALUES (:doctor_id, :starts_at, :ends_at)",
+                interval,
+            )
+            slots = []
+            for slot_start, period_end in periods:
+                while slot_start < period_end:
+                    slot_end = slot_start + SLOT_DURATION
+                    slots.append((data.doctor_id, timestamp(slot_start), timestamp(slot_end)))
+                    slot_start = slot_end
+            connection.executemany(
+                "INSERT INTO slots (doctor_id, starts_at, ends_at) VALUES (?, ?, ?)", slots
+            )
 
     def list_patients(self) -> list[Patient]:
         with self._connect() as connection:

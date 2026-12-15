@@ -17,6 +17,7 @@ from app.models import (
     AppointmentStatus,
     EntityId,
     PatientCreate,
+    ScheduleCreate,
     VisitComplete,
     local_today,
 )
@@ -89,6 +90,90 @@ def create_web_router(repository: ClinicRepository, templates: Jinja2Templates) 
             clinic=selected_clinic,
             day=selected_day,
             slots=slots,
+            notice=request.query_params.get("notice") == "schedule-created",
+        )
+
+    def schedule_form(
+        request: Request,
+        values: dict[str, str],
+        *,
+        status_code: int = 200,
+        errors: list[str] | None = None,
+    ) -> HTMLResponse:
+        clinics = repository.list_clinics()
+        clinic_id = values.get("clinic_id")
+        selected = next((clinic for clinic in clinics if str(clinic.id) == clinic_id), None)
+        if clinic_id is None and clinics:
+            selected = clinics[0]
+        return render(
+            request,
+            "schedule_form.html",
+            status_code=status_code,
+            nav="schedule-management",
+            clinics=clinics,
+            clinic=selected,
+            doctors=repository.list_doctors(selected.id) if selected else [],
+            values=values,
+            errors=errors,
+            today=local_today(),
+        )
+
+    @router.get("/schedule/manage", response_class=HTMLResponse)
+    def manage_schedule(request: Request, clinic_id: str | None = None) -> HTMLResponse:
+        values = {"day": (local_today() + timedelta(days=1)).isoformat()}
+        if clinic_id is not None:
+            values["clinic_id"] = clinic_id
+        return schedule_form(request, values)
+
+    @router.post("/schedule/manage", response_model=None)
+    def save_schedule(
+        request: Request,
+        clinic_id: Annotated[str, Form()] = "",
+        doctor_id: Annotated[str, Form()] = "",
+        day: Annotated[str, Form()] = "",
+        work_start: Annotated[str, Form()] = "",
+        work_end: Annotated[str, Form()] = "",
+        break_start: Annotated[str, Form()] = "",
+        break_end: Annotated[str, Form()] = "",
+    ) -> HTMLResponse | RedirectResponse:
+        values = {
+            "clinic_id": clinic_id,
+            "doctor_id": doctor_id,
+            "day": day,
+            "work_start": work_start,
+            "work_end": work_end,
+            "break_start": break_start,
+            "break_end": break_end,
+        }
+        try:
+            data = ScheduleCreate.model_validate(
+                values | {"break_start": break_start or None, "break_end": break_end or None}
+            )
+            repository.create_schedule(data)
+        except ValidationError as error:
+            labels = {
+                "clinic_id": "Выберите поликлинику из списка.",
+                "doctor_id": "Выберите врача из списка.",
+                "day": "Укажите существующую дату приёма.",
+                "work_start": "Укажите время начала работы.",
+                "work_end": "Укажите время окончания работы.",
+                "break_start": "Укажите время начала перерыва.",
+                "break_end": "Укажите время окончания перерыва.",
+            }
+            messages = [
+                str(item["ctx"]["error"])
+                if item["type"] == "value_error"
+                else labels[str(item["loc"][0])]
+                for item in error.errors()
+            ]
+            return schedule_form(request, values, status_code=422, errors=messages)
+        except NotFoundError as error:
+            return schedule_form(request, values, status_code=422, errors=[str(error)])
+        except ConflictError as error:
+            return schedule_form(request, values, status_code=409, errors=[str(error)])
+        return RedirectResponse(
+            f"/?clinic_id={data.clinic_id}&date={data.day.isoformat()}&notice=schedule-created",
+            status_code=303,
         )
 
     @router.get("/patients", response_class=HTMLResponse)

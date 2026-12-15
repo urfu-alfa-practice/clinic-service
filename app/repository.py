@@ -9,6 +9,7 @@ from pathlib import Path
 from app.errors import ConflictError, NotFoundError
 from app.models import (
     LOCAL_TIMEZONE,
+    SLOT_MINUTES,
     Appointment,
     AppointmentCreate,
     AppointmentStatus,
@@ -17,6 +18,7 @@ from app.models import (
     LabResult,
     Patient,
     PatientCreate,
+    ScheduleCreate,
     Slot,
     VisitComplete,
     local_today,
@@ -145,19 +147,20 @@ class ClinicRepository:
             ).fetchall()
         return [Doctor.model_validate(dict(row)) for row in rows]
 
-    def list_slots(self, clinic_id: int, day: date) -> list[Slot]:
+    def list_slots(self, clinic_id: int, day: date, *, doctor_id: int | None = None) -> list[Slot]:
         self.get_clinic(clinic_id)
         start = datetime.combine(day, time.min, LOCAL_TIMEZONE)
         end = start + timedelta(days=1) if day < date.max else datetime.max.replace(tzinfo=UTC)
         # Московская полночь 01.01.0001 выходит за нижнюю границу datetime в UTC.
         start_utc = start.astimezone(UTC) if day > date.min else datetime.min.replace(tzinfo=UTC)
+        query = SLOT_SELECT + " WHERE d.clinic_id = ? AND s.starts_at >= ? AND s.starts_at < ?"
+        parameters: list[int | str] = [clinic_id, timestamp(start_utc), timestamp(end)]
+        if doctor_id is not None:
+            query += " AND s.doctor_id = ?"
+            parameters.append(doctor_id)
+        query += " ORDER BY s.starts_at, d.full_name, s.id"
         with self._connect() as connection:
-            rows = connection.execute(
-                SLOT_SELECT
-                + " WHERE d.clinic_id = ? AND s.starts_at >= ? AND s.starts_at < ?"
-                + " ORDER BY s.starts_at, d.full_name, s.id",
-                (clinic_id, timestamp(start_utc), timestamp(end)),
-            ).fetchall()
+            rows = connection.execute(query, parameters).fetchall()
         return [Slot.model_validate(dict(row)) for row in rows]
 
     def get_slot(self, slot_id: int) -> Slot:
@@ -166,6 +169,68 @@ class ClinicRepository:
         if row is None:
             raise NotFoundError("Время приёма не найдено.")
         return Slot.model_validate(dict(row))
+
+    def create_schedule(self, data: ScheduleCreate) -> list[Slot]:
+        interval_start = datetime.combine(data.date, data.start_time, LOCAL_TIMEZONE)
+        interval_end = datetime.combine(data.date, data.end_time, LOCAL_TIMEZONE)
+        slot_starts = data.slot_starts()
+        with self._connect() as connection:
+            # Проверка пересечений и вставка новых слотов — под одной блокировкой.
+            connection.execute("BEGIN IMMEDIATE")
+            if (
+                connection.execute(
+                    "SELECT 1 FROM clinics WHERE id = ?", (data.clinic_id,)
+                ).fetchone()
+                is None
+            ):
+                raise NotFoundError("Поликлиника не найдена.")
+            doctor = connection.execute(
+                "SELECT clinic_id FROM doctors WHERE id = ?", (data.doctor_id,)
+            ).fetchone()
+            if doctor is None:
+                raise NotFoundError("Врач не найден.")
+            if doctor["clinic_id"] != data.clinic_id:
+                raise ConflictError(
+                    "Выбранный врач не относится к указанной поликлинике. "
+                    "Выберите врача этой поликлиники."
+                )
+            overlap = connection.execute(
+                """
+                SELECT s.starts_at, s.ends_at FROM slots s
+                WHERE s.doctor_id = ? AND s.starts_at < ? AND s.ends_at > ?
+                """,
+                (
+                    data.doctor_id,
+                    timestamp(interval_end),
+                    timestamp(interval_start),
+                ),
+            ).fetchall()
+            existing_intervals = [
+                (
+                    datetime.fromisoformat(row["starts_at"]),
+                    datetime.fromisoformat(row["ends_at"]),
+                )
+                for row in overlap
+            ]
+            slot_ids = []
+            for start in slot_starts:
+                slot_end = start + timedelta(minutes=SLOT_MINUTES)
+                if any(
+                    existing_start < slot_end and existing_end > start
+                    for existing_start, existing_end in existing_intervals
+                ):
+                    continue
+                cursor = connection.execute(
+                    "INSERT INTO slots (doctor_id, starts_at, ends_at) VALUES (?, ?, ?)",
+                    (
+                        data.doctor_id,
+                        timestamp(start),
+                        timestamp(slot_end),
+                    ),
+                )
+                assert cursor.lastrowid is not None
+                slot_ids.append(cursor.lastrowid)
+        return [self.get_slot(slot_id) for slot_id in slot_ids]
 
     def list_patients(self) -> list[Patient]:
         with self._connect() as connection:

@@ -22,13 +22,14 @@ button, input, textarea, select { font: inherit; }
 .brand { display: flex; gap: 12px; align-items: center; text-decoration: none; font-size: 20px; font-weight: 720; letter-spacing: -.5px; flex-shrink: 0; }
 .brand-mark { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 12px; background: var(--accent); color: #fff; font-size: 34px; line-height: 1; font-weight: 500; }
 .brand-caption { display: block; font-size: 10px; font-weight: 450; color: var(--muted); letter-spacing: .3px; }
-nav { display: flex; gap: 28px; align-self: stretch; align-items: stretch; }
+nav { display: flex; gap: 28px; align-self: stretch; align-items: stretch; flex-wrap: wrap; }
 nav a { display: flex; align-items: center; text-decoration: none; border-bottom: 2px solid transparent; padding: 0 2px; color: var(--muted); font-size: 13px; font-weight: 600; }
 nav a:hover, nav a[aria-current="page"] { color: var(--accent); border-bottom-color: var(--accent); }
 .availability span { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
 main { min-height: calc(100vh - 177px); padding-top: 46px; padding-bottom: 56px; }
 .page-heading { display: flex; align-items: center; justify-content: space-between; gap: 26px; margin-bottom: 30px; }
 .page-heading > .button { flex-shrink: 0; }
+.page-heading-actions { display: flex; gap: 10px; flex-wrap: wrap; }
 .eyebrow { color: var(--accent); font-size: 10px; font-weight: 750; letter-spacing: 1.4px; text-transform: uppercase; margin: 0 0 8px; }
 h1 { font-size: clamp(27px, 3.5vw, 36px); line-height: 1.25; letter-spacing: -1px; margin: 0; font-weight: 720; overflow-wrap: anywhere; }
 h2 { font-size: 16px; line-height: 1.5; font-weight: 650; margin: 0; }
@@ -49,6 +50,7 @@ p { margin: 8px 0; }
 .toolbar { display: flex; gap: 20px; align-items: end; padding: 22px 25px; margin-bottom: 24px; }
 .toolbar .field { margin: 0; }
 .toolbar .clinic-field { flex: 1; }
+.toolbar .doctor-field { flex: 1; }
 .toolbar .button { flex-shrink: 0; min-height: 44px; }
 .availability { color: var(--accent); background: #edf7f3; border: 1px solid #d9ece5; padding: 5px 10px; border-radius: 6px; font-size: 11px; display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 .table-scroll { overflow-x: auto; }

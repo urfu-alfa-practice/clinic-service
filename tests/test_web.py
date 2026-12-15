@@ -29,6 +29,49 @@ def test_schedule_and_booking_flow(client: TestClient, repository: ClinicReposit
     assert repository.get_slot(1).is_available
 
 
+def test_schedule_filters_slots_by_doctor(client: TestClient, repository: ClinicRepository) -> None:
+    day = repository.get_slot(1).starts_at.astimezone(LOCAL_TIMEZONE).date().isoformat()
+    params = {"clinic_id": 1, "date": day}
+    all_slots = client.get("/", params=params)
+    for slot_id in (1, 2, 4):
+        assert f"/appointments/new?slot_id={slot_id}" in all_slots.text
+
+    first_doctor = client.get("/", params={**params, "doctor_id": 1})
+    assert "/appointments/new?slot_id=1" in first_doctor.text
+    assert "/appointments/new?slot_id=4" in first_doctor.text
+    assert "/appointments/new?slot_id=2" not in first_doctor.text
+
+    second_doctor = client.get("/", params={**params, "doctor_id": 2})
+    assert "/appointments/new?slot_id=2" in second_doctor.text
+    assert "/appointments/new?slot_id=1" not in second_doctor.text
+    assert "/appointments/new?slot_id=4" not in second_doctor.text
+
+    # Врач из другой поликлиники не сужает список: фильтр просто не применяется.
+    foreign_doctor = client.get("/", params={**params, "doctor_id": 3})
+    assert "/appointments/new?slot_id=1" in foreign_doctor.text
+    assert "/appointments/new?slot_id=2" in foreign_doctor.text
+    assert "/appointments/new?slot_id=4" in foreign_doctor.text
+
+
+def test_empty_doctor_filter_shows_all_doctors(
+    client: TestClient, repository: ClinicRepository
+) -> None:
+    day = repository.get_slot(1).starts_at.astimezone(LOCAL_TIMEZONE).date().isoformat()
+    response = client.get("/", params={"clinic_id": 1, "date": day, "doctor_id": ""})
+    assert response.status_code == 200
+    for slot_id in (1, 2, 4):
+        assert f"/appointments/new?slot_id={slot_id}" in response.text
+
+
+def test_empty_clinic_filter_uses_first_clinic(
+    client: TestClient, repository: ClinicRepository
+) -> None:
+    day = repository.get_slot(1).starts_at.astimezone(LOCAL_TIMEZONE).date().isoformat()
+    response = client.get("/", params={"clinic_id": "", "date": day})
+    assert response.status_code == 200
+    assert "/appointments/new?slot_id=1" in response.text
+
+
 def test_patient_form_errors_preserve_input(client: TestClient) -> None:
     response = client.post(
         "/patients",
@@ -123,4 +166,5 @@ def test_styles_are_local(client: TestClient) -> None:
     assert response.status_code == 200
     assert "--accent:" in response.text
     text = client.get("/").text
-    assert "<script" not in text
+    assert "/static/schedule.js" in text
+    assert "<script>" not in text

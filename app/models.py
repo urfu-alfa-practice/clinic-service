@@ -1,10 +1,17 @@
 """Общие модели и правила ввода для API, HTML-форм и хранилища."""
 
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from enum import StrEnum
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    computed_field,
+    field_validator,
+)
 
 LOCAL_TIMEZONE = timezone(timedelta(hours=3), name="МСК")
 NAME_MAX_LENGTH = 120
@@ -83,6 +90,73 @@ class Slot(BaseModel):
     @property
     def is_available(self) -> bool:
         return self.appointment_id is None and self.starts_at > datetime.now(UTC)
+
+
+class ScheduleCreate(InputModel):
+    clinic_id: EntityId
+    doctor_id: EntityId
+    date: date
+    work_start: time
+    work_end: time
+    break_start: time | None = None
+    break_end: time | None = Field(default=None, validate_default=True)
+
+    @field_validator("date")
+    @classmethod
+    def validate_schedule_date(cls, value: date) -> date:
+        if value < local_today():
+            raise ValueError("Нельзя создавать расписание на прошедшую дату.")
+        return value
+
+    @field_validator("work_start", "work_end", "break_start", "break_end")
+    @classmethod
+    def validate_time_step(cls, value: time | None) -> time | None:
+        if value is not None and (value.minute % 30 != 0 or value.second or value.microsecond):
+            raise ValueError("Время должно быть кратно 30 минутам.")
+        return value
+
+    @field_validator("work_start")
+    @classmethod
+    def validate_start_not_in_past(cls, value: time, info: ValidationInfo) -> time:
+        schedule_date = info.data.get("date")
+        if schedule_date == local_today():
+            start = datetime.combine(schedule_date, value, LOCAL_TIMEZONE)
+            if start <= datetime.now(LOCAL_TIMEZONE):
+                raise ValueError(
+                    "Для сегодняшней даты начало рабочего интервала должно быть в будущем."
+                )
+        return value
+
+    @field_validator("work_end")
+    @classmethod
+    def validate_work_end(cls, value: time, info: ValidationInfo) -> time:
+        work_start = info.data.get("work_start")
+        if work_start is not None and work_start >= value:
+            raise ValueError("Окончание рабочего интервала должно быть позже начала.")
+        return value
+
+    @field_validator("break_end")
+    @classmethod
+    def validate_break(cls, value: time | None, info: ValidationInfo) -> time | None:
+        break_start = info.data.get("break_start")
+        if (break_start is None) != (value is None):
+            raise ValueError("Укажите обе границы перерыва или оставьте оба поля пустыми.")
+        work_start = info.data.get("work_start")
+        work_end = info.data.get("work_end")
+        if (
+            value is not None
+            and break_start is not None
+            and (
+                work_start is None
+                or work_end is None
+                or not work_start < break_start < value < work_end
+            )
+        ):
+            raise ValueError(
+                "Перерыв должен иметь ненулевую длительность и находиться строго внутри "
+                "рабочего интервала."
+            )
+        return value
 
 
 class AppointmentStatus(StrEnum):

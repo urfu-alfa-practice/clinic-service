@@ -1,0 +1,95 @@
+name: "Тест-кейсы (QA)"
+description: "ФИО, ссылка на PR и тест-кейсы к своей доработке"
+title: "Тест-кейсы: "
+labels: ["test-cases"]
+body:
+  - type: input
+    id: student
+    attributes:
+      label: "ФИО студента"
+      placeholder: "Иванов Иван Иванович"
+    validations:
+      required: true
+
+  - type: input
+    id: pull_request
+    attributes:
+      label: "Ссылка на ваш pull request с доработкой"
+      description: "Если работающей доработки нет, напишите здесь «нет»: тогда кейсы пишем на базовый сценарий из README."
+      placeholder: "https://github.com/urfu-alfa-practice/clinic-service/pull/1"
+    validations:
+      required: true
+
+  - type: textarea
+    id: case_1
+    attributes:
+      label: "Тест-кейс 1 (обязательный)"
+      description: "Заполните каждую строку. Источник правила — пункт задания или раздел README вашей доработки, из которого следует ожидаемый результат."
+      value: |
+        ID: TC-1
+        Название:
+        Тип: позитивный
+        Предусловие и данные:
+        Шаги:
+        Ожидаемый результат:
+        Источник правила:
+    validations:
+      required: true
+
+  - type: textarea
+    id: case_2
+    attributes:
+      label: "Тест-кейс 2 (обязательный)"
+      description: "Негативный кейс: предусмотренное поведение при неподходящих данных, а не поломка приложения."
+      value: |
+        ID: TC-2
+        Название:
+        Тип: негативный
+        Предусловие и данные:
+        Шаги:
+        Ожидаемый результат:
+        Источник правила:
+    validations:
+      required: true
+
+  - type: textarea
+    id: case_3
+    attributes:
+      label: "Тест-кейс 3 (обязательный)"
+      description: "Граничный кейс: значение на границе допустимого диапазона и рядом с ней."
+      value: |
+        ID: TC-3
+        Название:
+        Тип: граничный
+        Предусловие и данные:
+        Шаги:
+        Ожидаемый результат:
+        Источник правила:
+    validations:
+      required: true
+
+  - type: textarea
+    id: case_4
+    attributes:
+      label: "Тест-кейс 4 (необязательный)"
+      description: "Оставьте поле пустым, если четвёртого кейса нет."
+      value: |
+        ID: TC-4
+        Название:
+        Тип:
+        Предусловие и данные:
+        Шаги:
+        Ожидаемый результат:
+        Источник правила:
+
+  - type: textarea
+    id: defects
+    attributes:
+      label: "Найденные дефекты"
+      description: "Если тесты нашли ошибку в доработке: шаги, ожидаемо, фактически и что сделано (исправлено или почему нет)."
+
+  - type: textarea
+    id: uncovered
+    attributes:
+      label: "Что осталось непроверенным"
+      description: "Правила и ситуации, для которых вы не придумали кейс, и почему."

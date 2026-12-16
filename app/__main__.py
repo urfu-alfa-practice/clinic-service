@@ -1,6 +1,7 @@
-"""Запуск: python -m app [--demo] [--port 8000]."""
+"""Запуск: python -m app [--demo] [--db PATH] [--port 8000]."""
 
 import argparse
+from pathlib import Path
 
 import uvicorn
 
@@ -25,8 +26,14 @@ def main() -> None:
     parser.add_argument(
         "--port", type=port_number, default=8000, help="порт сервера (по умолчанию 8000)"
     )
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help="путь к файлу базы (по умолчанию data/clinic.sqlite3)",
+    )
     args = parser.parse_args()
-    uvicorn.run(create_app(demo=args.demo), host="127.0.0.1", port=args.port)
+    uvicorn.run(create_app(args.db, demo=args.demo), host="127.0.0.1", port=args.port)
 
 
 if __name__ == "__main__":

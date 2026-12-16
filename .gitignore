@@ -21,6 +21,10 @@ build/
 dist/
 *.egg-info/
 
+# E2E: артефакты Playwright
+test-results/
+playwright-report/
+
 # IDE и операционная система
 .DS_Store
 Thumbs.db

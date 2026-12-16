@@ -1,7 +1,9 @@
+from datetime import timedelta
+
 import pytest
 from fastapi.testclient import TestClient
 
-from app.models import LOCAL_TIMEZONE
+from app.models import LOCAL_TIMEZONE, local_today
 from app.repository import ClinicRepository
 
 
@@ -124,3 +126,121 @@ def test_styles_are_local(client: TestClient) -> None:
     assert "--accent:" in response.text
     text = client.get("/").text
     assert "<script" not in text
+
+
+def test_schedule_management_page_filters_doctors(client: TestClient) -> None:
+    response = client.get("/schedule/manage")
+    assert response.status_code == 200
+    assert "Управление расписанием" in response.text
+    assert 'name="doctor_id"' in response.text
+    assert "Соколова Анна Сергеевна" in response.text
+    assert "Белов Игорь Олегович" not in response.text
+    assert "Управление расписанием" in client.get("/").text
+    other = client.get("/schedule/manage", params={"clinic_id": 2})
+    assert other.status_code == 200
+    assert "Белов Игорь Олегович" in other.text
+    assert "Соколова Анна Сергеевна" not in other.text
+    assert client.get("/schedule/manage", params={"clinic_id": 999}).status_code == 404
+
+
+def test_schedule_management_creates_bookable_slots(client: TestClient) -> None:
+    day = (local_today() + timedelta(days=7)).isoformat()
+    response = client.post(
+        "/schedule",
+        data={
+            "clinic_id": "1",
+            "doctor_id": "1",
+            "date": day,
+            "work_start": "09:00",
+            "work_end": "11:00",
+            "break_start": "",
+            "break_end": "",
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    location = response.headers["location"]
+    assert "clinic_id=1" in location
+    assert f"date={day}" in location
+    assert "notice=slots-created" in location
+    schedule = client.get(location)
+    assert "Расписание создано." in schedule.text
+    assert "09:00" in schedule.text
+    slots = client.get("/api/slots", params={"clinic_id": 1, "date": day}).json()
+    assert len(slots) == 4
+    assert all(slot["is_available"] for slot in slots)
+    booked = client.post("/api/appointments", json={"slot_id": slots[0]["id"], "patient_id": 1})
+    assert booked.status_code == 201
+
+
+def test_schedule_management_error_preserves_values(client: TestClient) -> None:
+    day = (local_today() + timedelta(days=7)).isoformat()
+    response = client.post(
+        "/schedule",
+        data={
+            "clinic_id": "1",
+            "doctor_id": "1",
+            "date": day,
+            "work_start": "09:15",
+            "work_end": "11:00",
+            "break_start": "",
+            "break_end": "",
+        },
+    )
+    assert response.status_code == 422
+    assert "кратно 30 минутам" in response.text
+    assert 'value="09:15"' in response.text
+    assert '<option value="1" selected>' in response.text
+    assert client.get("/api/slots", params={"clinic_id": 1, "date": day}).json() == []
+
+
+def test_schedule_management_reports_overlap_without_partial_slots(
+    client: TestClient,
+) -> None:
+    day = (local_today() + timedelta(days=8)).isoformat()
+    payload = {
+        "clinic_id": "1",
+        "doctor_id": "1",
+        "date": day,
+        "work_start": "09:00",
+        "work_end": "10:00",
+        "break_start": "",
+        "break_end": "",
+    }
+    assert client.post("/schedule", data=payload, follow_redirects=False).status_code == 303
+    payload.update({"work_start": "09:30", "work_end": "10:30"})
+    response = client.post("/schedule", data=payload)
+    assert response.status_code == 409
+    assert "пересекается с существующим слотом" in response.text
+    assert len(client.get("/api/slots", params={"clinic_id": 1, "date": day}).json()) == 2
+
+
+@pytest.mark.parametrize(
+    "overrides,status,message",
+    [
+        ({"doctor_id": "3"}, 409, "не работает в выбранной поликлинике"),
+        ({"doctor_id": ""}, 422, "Выберите врача"),
+        ({"break_start": "10:00"}, 422, "оба поля перерыва"),
+        (
+            {"date": (local_today() - timedelta(days=1)).isoformat()},
+            422,
+            "не может быть в прошлом",
+        ),
+    ],
+)
+def test_schedule_management_form_errors(
+    client: TestClient, overrides: dict[str, str], status: int, message: str
+) -> None:
+    payload = {
+        "clinic_id": "1",
+        "doctor_id": "1",
+        "date": (local_today() + timedelta(days=7)).isoformat(),
+        "work_start": "09:00",
+        "work_end": "11:00",
+        "break_start": "",
+        "break_end": "",
+    }
+    payload.update(overrides)
+    response = client.post("/schedule", data=payload)
+    assert response.status_code == status
+    assert message in response.text

@@ -17,28 +17,49 @@ from app.models import (
     AppointmentStatus,
     EntityId,
     PatientCreate,
+    ScheduleCreate,
     VisitComplete,
     local_today,
 )
 from app.repository import ClinicRepository
 
+TIME_FIELDS = {"starts_at", "ends_at", "break_starts_at", "break_ends_at"}
+
 
 def field_errors(error: ValidationError) -> dict[str, str]:
     messages = {}
     for item in error.errors():
-        field = str(item["loc"][0])
+        field = str(item["loc"][0]) if item["loc"] else "__form__"
         if item["type"] == "string_too_long":
             message = f"Сократите текст до {item['ctx']['max_length']} символов."
         elif item["type"] == "value_error":
             message = str(item["ctx"]["error"])
         elif field == "birth_date":
             message = "Укажите существующую дату рождения."
+        elif field in TIME_FIELDS:
+            message = "Укажите время в формате ЧЧ:ММ, например 09:30."
+        elif field in {"date", "day"}:
+            message = "Укажите существующую дату."
+        elif field in {"clinic_id", "doctor_id"}:
+            message = "Выберите значение из списка."
         elif field == "patient_id":
             message = "Выберите пациента из списка."
         else:
             message = "Заполните поле — пробелы не считаются текстом."
         messages[field] = message
     return messages
+
+
+def default_schedule_values(clinic_id: int | None = None) -> dict[str, str]:
+    return {
+        "clinic_id": str(clinic_id) if clinic_id is not None else "",
+        "doctor_id": "",
+        "date": (local_today() + timedelta(days=1)).isoformat(),
+        "starts_at": "09:00",
+        "ends_at": "11:00",
+        "break_starts_at": "",
+        "break_ends_at": "",
+    }
 
 
 def create_web_router(repository: ClinicRepository, templates: Jinja2Templates) -> APIRouter:
@@ -81,6 +102,13 @@ def create_web_router(repository: ClinicRepository, templates: Jinja2Templates) 
             selected_clinic = clinics[0]
         if selected_clinic:
             slots = repository.list_slots(selected_clinic.id, selected_day)
+        notice = None
+        if request.query_params.get("notice") == "schedule_created":
+            created = request.query_params.get("created", "")
+            if created.isdigit():
+                notice = f"Создано слотов: {int(created)}. Расписание обновлено."
+            else:
+                notice = "Расписание обновлено."
         return render(
             request,
             "schedule.html",
@@ -89,6 +117,100 @@ def create_web_router(repository: ClinicRepository, templates: Jinja2Templates) 
             clinic=selected_clinic,
             day=selected_day,
             slots=slots,
+            notice=notice,
+        )
+
+    def schedule_manage_page(
+        request: Request,
+        *,
+        status_code: int = 200,
+        values: dict[str, str] | None = None,
+        errors: dict[str, str] | None = None,
+    ) -> HTMLResponse:
+        clinics = repository.list_clinics()
+        values = dict(values or {})
+        selected_clinic = clinics[0] if clinics else None
+        if values.get("clinic_id"):
+            try:
+                requested_id = int(values["clinic_id"])
+            except ValueError:
+                requested_id = None
+            if requested_id is not None:
+                selected_clinic = next(
+                    (clinic for clinic in clinics if clinic.id == requested_id),
+                    selected_clinic,
+                )
+        doctors = repository.list_doctors(selected_clinic.id) if selected_clinic else []
+        defaults = default_schedule_values(selected_clinic.id if selected_clinic else None)
+        for key, default in defaults.items():
+            values.setdefault(key, default)
+        if selected_clinic is not None and not values.get("clinic_id"):
+            values["clinic_id"] = str(selected_clinic.id)
+        return render(
+            request,
+            "schedule_manage.html",
+            status_code=status_code,
+            nav="schedule",
+            clinics=clinics,
+            clinic=selected_clinic,
+            doctors=doctors,
+            values=values,
+            errors=errors or {},
+            today=local_today(),
+        )
+
+    @router.get("/schedule/manage", response_class=HTMLResponse)
+    def schedule_manage(request: Request, clinic_id: EntityId | None = None) -> HTMLResponse:
+        values = {}
+        if clinic_id is not None:
+            repository.get_clinic(clinic_id)
+            values["clinic_id"] = str(clinic_id)
+        return schedule_manage_page(request, values=values)
+
+    @router.post("/schedule/manage", response_model=None)
+    def create_schedule(
+        request: Request,
+        clinic_id: Annotated[str, Form()] = "",
+        doctor_id: Annotated[str, Form()] = "",
+        day: Annotated[str, Form(alias="date")] = "",
+        starts_at: Annotated[str, Form()] = "",
+        ends_at: Annotated[str, Form()] = "",
+        break_starts_at: Annotated[str, Form()] = "",
+        break_ends_at: Annotated[str, Form()] = "",
+    ) -> HTMLResponse | RedirectResponse:
+        values = {
+            "clinic_id": clinic_id,
+            "doctor_id": doctor_id,
+            "date": day,
+            "starts_at": starts_at,
+            "ends_at": ends_at,
+            "break_starts_at": break_starts_at,
+            "break_ends_at": break_ends_at,
+        }
+        try:
+            data = ScheduleCreate.model_validate(
+                {
+                    **values,
+                    "break_starts_at": break_starts_at or None,
+                    "break_ends_at": break_ends_at or None,
+                }
+            )
+            slots = repository.create_schedule(data)
+        except ValidationError as error:
+            return schedule_manage_page(
+                request, status_code=422, values=values, errors=field_errors(error)
+            )
+        except (ConflictError, NotFoundError) as error:
+            return schedule_manage_page(
+                request,
+                status_code=409 if isinstance(error, ConflictError) else 404,
+                values=values,
+                errors={"__form__": str(error)},
+            )
+        return RedirectResponse(
+            f"/?clinic_id={data.clinic_id}&date={data.day.isoformat()}"
+            f"&notice=schedule_created&created={len(slots)}",
+            status_code=303,
         )
 
     @router.get("/patients", response_class=HTMLResponse)

@@ -1,3 +1,5 @@
+from datetime import date
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -85,6 +87,8 @@ def test_complete_and_escape_note(client: TestClient, past_appointment: int) -> 
         ("/patients/999", 404),
         ("/appointments/999", 404),
         ("/appointments/new?slot_id=999", 404),
+        ("/schedule/new", 200),
+        ("/schedule/new?clinic_id=999", 404),
         ("/unknown", 404),
         ("/?clinic_id=999", 404),
         ("/?date=bad", 422),
@@ -97,15 +101,28 @@ def test_pages(client: TestClient, path: str, status: int) -> None:
     assert '<html lang="ru">' in response.text
 
 
-def test_cross_site_posts_rejected(client: TestClient) -> None:
+def test_cross_site_posts_rejected(client: TestClient, repository: ClinicRepository) -> None:
     for path, kwargs in (
         ("/patients", {"data": {"full_name": "Иван", "birth_date": "2000-01-01"}}),
         ("/api/appointments", {"json": {"slot_id": 1, "patient_id": 1}}),
+        (
+            "/schedule",
+            {
+                "data": {
+                    "clinic_id": "1",
+                    "doctor_id": "1",
+                    "day": "2099-01-01",
+                    "work_start": "12:00",
+                    "work_end": "13:00",
+                }
+            },
+        ),
     ):
         response = client.post(path, headers={"Origin": "https://other.example"}, **kwargs)
         assert response.status_code == 403
     assert len(client.get("/api/patients").json()) == 2
     assert client.get("/api/appointments").json() == []
+    assert repository.list_slots(1, date(2099, 1, 1)) == []
 
 
 def test_same_origin_post_and_untrusted_host(client: TestClient) -> None:

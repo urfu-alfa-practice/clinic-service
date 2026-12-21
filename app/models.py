@@ -4,7 +4,15 @@ from datetime import UTC, date, datetime, time, timedelta, timezone
 from enum import StrEnum
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    computed_field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 LOCAL_TIMEZONE = timezone(timedelta(hours=3), name="МСК")
 NAME_MAX_LENGTH = 120
@@ -231,3 +239,170 @@ class PatientCard(BaseModel):
     patient: Patient
     appointments: list[Appointment]
     lab_results: list[LabResult]
+
+
+# --- Отделения --------------------------------------------------------------------------------
+
+ROOM_NUMBER_MAX_LENGTH = 30
+
+
+def local_time(value: time | None) -> str | None:
+    """Время для JSON и хранения: ЧЧ:ММ без секунд."""
+    return value.strftime("%H:%M") if value is not None else None
+
+
+class ClinicHours(InputModel):
+    """Рабочие часы поликлиники: одна пара «открытие — закрытие» на все дни."""
+
+    opens_at: time
+    closes_at: time
+
+    @field_validator("opens_at", "closes_at", mode="before")
+    @classmethod
+    def parse_boundary(cls, value: object) -> time | None:
+        return ScheduleIntervalCreate.parse_time(value)
+
+    @field_validator("opens_at", "closes_at")
+    @classmethod
+    def check_step(cls, value: time | None) -> time | None:
+        return ScheduleIntervalCreate.validate_step(value)
+
+    @model_validator(mode="after")
+    def check_order(self) -> "ClinicHours":
+        if self.opens_at >= self.closes_at:
+            raise ValueError("Окончание должно быть позже начала.")
+        return self
+
+
+class ClinicHoursView(BaseModel):
+    id: EntityId
+    name: str
+    address: str
+    opens_at: str
+    closes_at: str
+
+
+class DepartmentCreate(InputModel):
+    name: str = Field(min_length=1, max_length=NAME_MAX_LENGTH)
+
+
+class Department(BaseModel):
+    id: EntityId
+    clinic_id: EntityId
+    name: str
+
+
+class RoomCreate(InputModel):
+    number: str = Field(min_length=1, max_length=ROOM_NUMBER_MAX_LENGTH)
+    specializations: list[Annotated[str, Field(min_length=1, max_length=NAME_MAX_LENGTH)]] = Field(
+        min_length=1
+    )
+
+    @field_validator("specializations")
+    @classmethod
+    def unique_specializations(cls, values: list[str]) -> list[str]:
+        if len(set(values)) != len(values):
+            raise ValueError("Специализации не должны повторяться.")
+        return values
+
+
+class Room(BaseModel):
+    id: EntityId
+    department_id: EntityId
+    number: str
+    specializations: list[str]
+
+
+class AssignmentCreate(InputModel):
+    """Назначение врача в кабинет: интервал внутри одного дня по МСК."""
+
+    doctor_id: EntityId
+    day: date = Field(alias="date")
+    start_time: time
+    end_time: time
+
+    @field_validator("day", mode="before")
+    @classmethod
+    def parse_day(cls, value: object) -> date:
+        return ScheduleIntervalCreate.parse_day(value)
+
+    @field_validator("start_time", "end_time", mode="before")
+    @classmethod
+    def parse_time(cls, value: object) -> time | None:
+        return ScheduleIntervalCreate.parse_time(value)
+
+    @field_validator("start_time", "end_time")
+    @classmethod
+    def check_step(cls, value: time | None) -> time | None:
+        return ScheduleIntervalCreate.validate_step(value)
+
+    @model_validator(mode="after")
+    def check_interval(self) -> "AssignmentCreate":
+        if self.start_time >= self.end_time:
+            raise ValueError("Окончание должно быть позже начала в пределах одной даты.")
+        return self
+
+    @property
+    def starts_at(self) -> datetime:
+        return datetime.combine(self.day, self.start_time, LOCAL_TIMEZONE)
+
+    @property
+    def ends_at(self) -> datetime:
+        return datetime.combine(self.day, self.end_time, LOCAL_TIMEZONE)
+
+
+class IntervalView(BaseModel):
+    """Интервал в ответе API: тот же набор полей, время — ЧЧ:ММ."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    clinic_id: EntityId
+    doctor_id: EntityId
+    day: date = Field(alias="date")
+    start_time: time
+    end_time: time
+    break_start: time | None = None
+    break_end: time | None = None
+
+    @field_serializer("start_time", "end_time", "break_start", "break_end")
+    def serialize_time(self, value: time | None) -> str | None:
+        return local_time(value)
+
+
+class Assignment(BaseModel):
+    id: EntityId
+    room_id: EntityId
+    doctor_id: EntityId
+    day: date = Field(alias="date")
+    start_time: time
+    end_time: time
+
+    @field_serializer("start_time", "end_time")
+    def serialize_time(self, value: time) -> str:
+        return local_time(value)
+
+
+class AssignmentView(BaseModel):
+    id: EntityId
+    doctor_id: EntityId
+    full_name: str
+    start_time: time
+    end_time: time
+
+    @field_serializer("start_time", "end_time")
+    def serialize_time(self, value: time) -> str:
+        return local_time(value)
+
+
+class RoomView(BaseModel):
+    id: EntityId
+    number: str
+    specializations: list[str]
+    assignments: list[AssignmentView]
+
+
+class DepartmentView(BaseModel):
+    id: EntityId
+    clinic_id: EntityId
+    name: str
+    rooms: list[RoomView]

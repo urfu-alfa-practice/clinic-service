@@ -315,7 +315,8 @@ def test_existing_operations_match_app(design_check: ModuleType, client: TestCli
         for method in item
         if method in design_check.METHODS
     }
-    assert actual == set(design_check.EXISTING_OPERATIONS)
+    # Операции отделений добавлены в раунде 3: существующие одиннадцать должны остаться.
+    assert set(design_check.EXISTING_OPERATIONS) <= actual
 
 
 def test_spec_template_is_parseable_and_leads_to_right_version() -> None:

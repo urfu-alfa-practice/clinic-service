@@ -13,14 +13,26 @@ from app.models import (
     Appointment,
     AppointmentCreate,
     AppointmentStatus,
+    Assignment,
+    AssignmentCreate,
+    AssignmentView,
     Clinic,
+    ClinicHours,
+    ClinicHoursView,
+    Department,
+    DepartmentCreate,
+    DepartmentView,
     Doctor,
     LabResult,
     Patient,
     PatientCreate,
+    Room,
+    RoomCreate,
+    RoomView,
     ScheduleIntervalCreate,
     Slot,
     VisitComplete,
+    local_time,
     local_today,
 )
 
@@ -107,10 +119,80 @@ SCHEDULE_INTERVALS_SCHEMA = """
     );
 """
 
+# Версия 3: отделения, кабинеты, назначения и рабочие часы поликлиник.
+# По одному выражению: executescript завершает транзакцию, а миграция должна быть атомарной.
+DEPARTMENTS_MIGRATION = (
+    "ALTER TABLE clinics ADD COLUMN opens_at TEXT",
+    "ALTER TABLE clinics ADD COLUMN closes_at TEXT",
+    """
+    CREATE TABLE IF NOT EXISTS departments (
+        id INTEGER PRIMARY KEY,
+        clinic_id INTEGER NOT NULL REFERENCES clinics(id),
+        name TEXT NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 120),
+        UNIQUE (clinic_id, name)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS rooms (
+        id INTEGER PRIMARY KEY,
+        department_id INTEGER NOT NULL REFERENCES departments(id),
+        number TEXT NOT NULL CHECK (length(trim(number)) BETWEEN 1 AND 30),
+        UNIQUE (department_id, number)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS room_specializations (
+        room_id INTEGER NOT NULL REFERENCES rooms(id),
+        specialty TEXT NOT NULL CHECK (length(trim(specialty)) BETWEEN 1 AND 120),
+        PRIMARY KEY (room_id, specialty)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS assignments (
+        id INTEGER PRIMARY KEY,
+        doctor_id INTEGER NOT NULL REFERENCES doctors(id),
+        room_id INTEGER NOT NULL REFERENCES rooms(id),
+        starts_at TEXT NOT NULL,
+        ends_at TEXT NOT NULL CHECK (ends_at > starts_at)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS assignments_by_room ON assignments (room_id)",
+    "CREATE INDEX IF NOT EXISTS assignments_by_doctor ON assignments (doctor_id)",
+)
+
+ROOM_SELECT = """
+    SELECT r.id, r.department_id, r.number, a.id AS assignment_id, a.doctor_id,
+           d.full_name AS doctor_name, a.starts_at, a.ends_at
+    FROM rooms r
+    LEFT JOIN assignments a ON a.room_id = r.id AND a.starts_at >= ? AND a.starts_at < ?
+    LEFT JOIN doctors d ON d.id = a.doctor_id
+    WHERE r.department_id = ?
+"""
+
+ASSIGNMENT_SELECT = """
+    SELECT a.id, a.doctor_id, a.room_id, d.full_name AS doctor_name, a.starts_at, a.ends_at
+    FROM assignments a
+    JOIN doctors d ON d.id = a.doctor_id
+"""
+
 
 def timestamp(value: datetime) -> str:
     """Единый формат UTC нужен в том числе для сравнения дат в SQLite."""
     return value.astimezone(UTC).isoformat(timespec="seconds")
+
+
+def day_bounds(day: date) -> tuple[str, str]:
+    """Границы суток по МСК в UTC: назначение относится к дню по началу в МСК."""
+    start = datetime.combine(day, time.min, LOCAL_TIMEZONE)
+    end = start + timedelta(days=1) if day < date.max else datetime.max.replace(tzinfo=UTC)
+    # Московская полночь 01.01.0001 выходит за нижнюю границу datetime в UTC.
+    start_utc = start.astimezone(UTC) if day > date.min else datetime.min.replace(tzinfo=UTC)
+    return timestamp(start_utc), timestamp(end)
+
+
+def stored_time(value: str) -> time:
+    """Время из базы (UTC) — в МСК."""
+    return datetime.fromisoformat(value).astimezone(LOCAL_TIMEZONE).time()
 
 
 class ClinicRepository:
@@ -137,11 +219,15 @@ class ClinicRepository:
             else:
                 connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 2:
+            if version > 3:
                 raise RuntimeError("Эта база создана более новой версией приложения.")
             if version < 2:
                 connection.execute(SCHEDULE_INTERVALS_SCHEMA)
                 connection.execute("PRAGMA user_version = 2")
+            if version < 3:
+                for statement in DEPARTMENTS_MIGRATION:
+                    connection.execute(statement)
+                connection.execute("PRAGMA user_version = 3")
 
     def list_clinics(self) -> list[Clinic]:
         with self._connect() as connection:
@@ -212,6 +298,15 @@ class ClinicRepository:
                     "Рабочий интервал пересекается с расписанием врача. "
                     "Выберите другое время с учётом перерыва."
                 )
+            hours = connection.execute(
+                "SELECT opens_at, closes_at FROM clinics WHERE id = ?", (data.clinic_id,)
+            ).fetchone()
+            # П4: пока часы поликлиники не заданы, ограничения нет.
+            if hours["opens_at"] is not None and (
+                data.start_time < time.fromisoformat(hours["opens_at"])
+                or data.end_time > time.fromisoformat(hours["closes_at"])
+            ):
+                raise ConflictError("Рабочий интервал выходит за рабочие часы поликлиники.")
             connection.execute(
                 "INSERT INTO schedule_intervals (doctor_id, starts_at, ends_at) VALUES (?, ?, ?)",
                 (data.doctor_id, start, end),
@@ -223,6 +318,250 @@ class ClinicRepository:
                     for start, end in data.slot_bounds()
                 ],
             )
+
+    # --- Отделения -------------------------------------------------------------------------------
+
+    def set_clinic_hours(self, clinic_id: int, data: ClinicHours) -> ClinicHoursView:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            clinic = connection.execute(
+                "SELECT * FROM clinics WHERE id = ?", (clinic_id,)
+            ).fetchone()
+            if clinic is None:
+                raise NotFoundError("Поликлиника не найдена.")
+            opens, closes = local_time(data.opens_at), local_time(data.closes_at)
+            connection.execute(
+                "UPDATE clinics SET opens_at = ?, closes_at = ? WHERE id = ?",
+                (opens, closes, clinic_id),
+            )
+        return ClinicHoursView(
+            id=clinic["id"],
+            name=clinic["name"],
+            address=clinic["address"],
+            opens_at=opens,
+            closes_at=closes,
+        )
+
+    def create_department(self, clinic_id: int, data: DepartmentCreate) -> Department:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            clinic = connection.execute(
+                "SELECT 1 FROM clinics WHERE id = ?", (clinic_id,)
+            ).fetchone()
+            if clinic is None:
+                raise NotFoundError("Поликлиника не найдена.")
+            try:
+                cursor = connection.execute(
+                    "INSERT INTO departments (clinic_id, name) VALUES (?, ?)",
+                    (clinic_id, data.name),
+                )
+            except sqlite3.IntegrityError as error:
+                # Поликлиника проверена выше, значит нарушена уникальность названия.
+                raise ConflictError("Отделение с таким названием уже есть.") from error
+            department_id = cursor.lastrowid
+            assert department_id is not None
+        return self.get_department(department_id)
+
+    def get_department(self, department_id: int) -> Department:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM departments WHERE id = ?", (department_id,)
+            ).fetchone()
+        if row is None:
+            raise NotFoundError("Отделение не найдено.")
+        return Department.model_validate(dict(row))
+
+    def list_departments(self, clinic_id: int) -> list[Department]:
+        self.get_clinic(clinic_id)
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM departments WHERE clinic_id = ? ORDER BY name, id", (clinic_id,)
+            ).fetchall()
+        return [Department.model_validate(dict(row)) for row in rows]
+
+    def get_department_view(self, department_id: int, day: date) -> DepartmentView:
+        """Отделение с кабинетами и назначениями врачей на день по МСК."""
+        start, end = day_bounds(day)
+        with self._connect() as connection:
+            department = connection.execute(
+                "SELECT * FROM departments WHERE id = ?", (department_id,)
+            ).fetchone()
+            if department is None:
+                raise NotFoundError("Отделение не найдено.")
+            specializations: dict[int, list[str]] = {}
+            for row in connection.execute(
+                "SELECT rs.room_id, rs.specialty FROM room_specializations rs"
+                " JOIN rooms r ON r.id = rs.room_id WHERE r.department_id = ?"
+                " ORDER BY rs.room_id, rs.specialty",
+                (department_id,),
+            ):
+                specializations.setdefault(row["room_id"], []).append(row["specialty"])
+            rows = connection.execute(ROOM_SELECT, (start, end, department_id)).fetchall()
+        rooms: dict[int, RoomView] = {}
+        for row in rows:
+            view = rooms.setdefault(
+                row["id"],
+                RoomView(
+                    id=row["id"],
+                    number=row["number"],
+                    specializations=specializations.get(row["id"], []),
+                    assignments=[],
+                ),
+            )
+            if row["assignment_id"] is not None:
+                view.assignments.append(
+                    AssignmentView(
+                        id=row["assignment_id"],
+                        doctor_id=row["doctor_id"],
+                        full_name=row["doctor_name"],
+                        start_time=stored_time(row["starts_at"]),
+                        end_time=stored_time(row["ends_at"]),
+                    )
+                )
+        return DepartmentView(
+            id=department["id"],
+            clinic_id=department["clinic_id"],
+            name=department["name"],
+            rooms=list(rooms.values()),
+        )
+
+    def add_room(self, department_id: int, data: RoomCreate) -> Room:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            department = connection.execute(
+                "SELECT 1 FROM departments WHERE id = ?", (department_id,)
+            ).fetchone()
+            if department is None:
+                raise NotFoundError("Отделение не найдено.")
+            try:
+                cursor = connection.execute(
+                    "INSERT INTO rooms (department_id, number) VALUES (?, ?)",
+                    (department_id, data.number),
+                )
+                room_id = cursor.lastrowid
+                assert room_id is not None
+                connection.executemany(
+                    "INSERT INTO room_specializations (room_id, specialty) VALUES (?, ?)",
+                    [(room_id, specialty) for specialty in data.specializations],
+                )
+            except sqlite3.IntegrityError as error:
+                raise ConflictError("Кабинет с таким номером уже есть.") from error
+        return self.get_room(room_id)
+
+    def get_room(self, room_id: int) -> Room:
+        with self._connect() as connection:
+            row = connection.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+            if row is None:
+                raise NotFoundError("Кабинет не найден.")
+            specializations = [
+                item["specialty"]
+                for item in connection.execute(
+                    "SELECT specialty FROM room_specializations WHERE room_id = ?"
+                    " ORDER BY specialty",
+                    (room_id,),
+                )
+            ]
+        return Room(
+            id=row["id"],
+            department_id=row["department_id"],
+            number=row["number"],
+            specializations=specializations,
+        )
+
+    def list_room_assignments(self, room_id: int, day: date) -> list[AssignmentView]:
+        self.get_room(room_id)
+        start, end = day_bounds(day)
+        with self._connect() as connection:
+            rows = connection.execute(
+                ASSIGNMENT_SELECT + " WHERE a.room_id = ? AND a.starts_at >= ? AND a.starts_at < ?"
+                " ORDER BY a.starts_at, a.id",
+                (room_id, start, end),
+            ).fetchall()
+        return [
+            AssignmentView(
+                id=row["id"],
+                doctor_id=row["doctor_id"],
+                full_name=row["doctor_name"],
+                start_time=stored_time(row["starts_at"]),
+                end_time=stored_time(row["ends_at"]),
+            )
+            for row in rows
+        ]
+
+    def get_assignment(self, assignment_id: int) -> Assignment:
+        with self._connect() as connection:
+            row = connection.execute(
+                ASSIGNMENT_SELECT + " WHERE a.id = ?", (assignment_id,)
+            ).fetchone()
+        if row is None:
+            raise NotFoundError("Назначение не найдено.")
+        starts_at = datetime.fromisoformat(row["starts_at"]).astimezone(LOCAL_TIMEZONE)
+        return Assignment(
+            id=row["id"],
+            room_id=row["room_id"],
+            doctor_id=row["doctor_id"],
+            date=starts_at.date(),
+            start_time=starts_at.time(),
+            end_time=stored_time(row["ends_at"]),
+        )
+
+    def assign_doctor(self, room_id: int, data: AssignmentCreate) -> Assignment:
+        with self._connect() as connection:
+            # Все проверки и вставка под одной блокировкой: два запроса не займут одно время.
+            connection.execute("BEGIN IMMEDIATE")
+            room = connection.execute(
+                """
+                SELECT dep.clinic_id, c.opens_at, c.closes_at
+                FROM rooms r
+                JOIN departments dep ON dep.id = r.department_id
+                JOIN clinics c ON c.id = dep.clinic_id
+                WHERE r.id = ?
+                """,
+                (room_id,),
+            ).fetchone()
+            if room is None:
+                raise NotFoundError("Кабинет не найден.")
+            doctor = connection.execute(
+                "SELECT clinic_id FROM doctors WHERE id = ?", (data.doctor_id,)
+            ).fetchone()
+            if doctor is None:
+                raise NotFoundError("Врач не найден.")
+            # Как и при создании рабочего интервала: врач должен работать в этой поликлинике.
+            if doctor["clinic_id"] != room["clinic_id"]:
+                raise NotFoundError("Врач работает в другой поликлинике.")
+            start, end = timestamp(data.starts_at), timestamp(data.ends_at)
+            day_start, day_end = day_bounds(data.day)
+            # Отказы проверяются в порядке П1, П2, П3, П4 — называется первое нарушенное правило.
+            if connection.execute(
+                "SELECT 1 FROM assignments WHERE doctor_id = ? AND starts_at < ? AND ends_at > ?"
+                " LIMIT 1",
+                (data.doctor_id, end, start),
+            ).fetchone():
+                raise ConflictError("У врача уже есть назначение на это время.")
+            if connection.execute(
+                "SELECT 1 FROM assignments WHERE room_id = ? AND starts_at < ? AND ends_at > ?"
+                " LIMIT 1",
+                (room_id, end, start),
+            ).fetchone():
+                raise ConflictError("Кабинет занят на это время.")
+            if connection.execute(
+                "SELECT 1 FROM assignments WHERE doctor_id = ? AND room_id != ?"
+                " AND starts_at >= ? AND starts_at < ? LIMIT 1",
+                (data.doctor_id, room_id, day_start, day_end),
+            ).fetchone():
+                raise ConflictError("Врач уже принимает в этот день в другом кабинете.")
+            if room["opens_at"] is not None and (
+                data.start_time < time.fromisoformat(room["opens_at"])
+                or data.end_time > time.fromisoformat(room["closes_at"])
+            ):
+                raise ConflictError("Время назначения выходит за рабочие часы поликлиники.")
+            cursor = connection.execute(
+                "INSERT INTO assignments (doctor_id, room_id, starts_at, ends_at) VALUES (?, ?, ?, ?)",
+                (data.doctor_id, room_id, start, end),
+            )
+            assignment_id = cursor.lastrowid
+            assert assignment_id is not None
+        return self.get_assignment(assignment_id)
 
     def list_patients(self) -> list[Patient]:
         with self._connect() as connection:

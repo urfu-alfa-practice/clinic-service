@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
+from app import models as m
 from app.errors import ConflictError, NotFoundError
 from app.models import (
     LOCAL_TIMEZONE,
@@ -113,6 +114,61 @@ def timestamp(value: datetime) -> str:
     return value.astimezone(UTC).isoformat(timespec="seconds")
 
 
+DEPARTMENT_MIGRATION = (
+    """ALTER TABLE clinics ADD COLUMN opens_min INTEGER NOT NULL DEFAULT 0
+       CHECK (opens_min >= 0 AND opens_min % 30 = 0)""",
+    """ALTER TABLE clinics ADD COLUMN closes_min INTEGER NOT NULL DEFAULT 1440
+       CHECK (closes_min <= 1440 AND closes_min % 30 = 0 AND opens_min < closes_min)""",
+    """CREATE TABLE departments (
+        id INTEGER PRIMARY KEY, clinic_id INTEGER NOT NULL REFERENCES clinics(id),
+        name TEXT NOT NULL, name_key TEXT NOT NULL, UNIQUE(clinic_id,name_key))""",
+    """CREATE TABLE rooms (
+        id INTEGER PRIMARY KEY, department_id INTEGER NOT NULL REFERENCES departments(id),
+        number TEXT NOT NULL, number_key TEXT NOT NULL, UNIQUE(department_id,number_key))""",
+    """CREATE TABLE room_specialties (
+        room_id INTEGER NOT NULL REFERENCES rooms(id), specialty TEXT NOT NULL,
+        specialty_key TEXT NOT NULL, PRIMARY KEY(room_id,specialty_key))""",
+    """CREATE TABLE room_assignments (
+        slot_id INTEGER PRIMARY KEY REFERENCES slots(id), room_id INTEGER NOT NULL REFERENCES rooms(id))""",
+    "CREATE INDEX assignments_by_room ON room_assignments(room_id)",
+)
+
+
+def day_bounds(day: date) -> tuple[str, str]:
+    start = datetime.combine(day, time.min, LOCAL_TIMEZONE)
+    return timestamp(start), timestamp(start + timedelta(days=1))
+
+
+def assignment_from(row: sqlite3.Row, room_id: int) -> m.Assignment:
+    return m.Assignment(
+        slot_id=row["slot_id"],
+        room_id=room_id,
+        doctor_id=row["doctor_id"],
+        full_name=row["full_name"],
+        specialty=row["specialty"],
+        starts_at=datetime.fromisoformat(row["starts_at"]).astimezone(LOCAL_TIMEZONE),
+        ends_at=datetime.fromisoformat(row["ends_at"]).astimezone(LOCAL_TIMEZONE),
+    )
+
+
+def clinic_hours(db: sqlite3.Connection, clinic_id: int) -> m.Hours:
+    row = db.execute(
+        "SELECT opens_min, closes_min FROM clinics WHERE id=?", (clinic_id,)
+    ).fetchone()
+    if row is None:
+        raise NotFoundError("Поликлиника не найдена.")
+    return m.Hours.from_minutes(*row)
+
+
+def find_department(db: sqlite3.Connection, department_id: int) -> m.Department:
+    row = db.execute(
+        "SELECT id,clinic_id,name FROM departments WHERE id=?", (department_id,)
+    ).fetchone()
+    if row is None:
+        raise NotFoundError("Отделение не найдено.")
+    return m.Department(**dict(row))
+
+
 class ClinicRepository:
     def __init__(self, database_path: Path) -> None:
         self.database_path = database_path
@@ -137,11 +193,15 @@ class ClinicRepository:
             else:
                 connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 2:
+            if version > 3:
                 raise RuntimeError("Эта база создана более новой версией приложения.")
             if version < 2:
                 connection.execute(SCHEDULE_INTERVALS_SCHEMA)
                 connection.execute("PRAGMA user_version = 2")
+            if version < 3:
+                for statement in DEPARTMENT_MIGRATION:
+                    connection.execute(statement)
+                connection.execute("PRAGMA user_version = 3")
 
     def list_clinics(self) -> list[Clinic]:
         with self._connect() as connection:
@@ -372,3 +432,170 @@ class ClinicRepository:
                     return False
             populate_demo(connection, today=local_today())
         return True
+
+    def get_hours(self, clinic_id: int) -> m.Hours:
+        with self._connect() as db:
+            return clinic_hours(db, clinic_id)
+
+    def set_hours(self, clinic_id: int, data: m.Hours) -> m.Hours:
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            clinic_hours(db, clinic_id)
+            active = db.execute(
+                """SELECT s.starts_at,s.ends_at FROM room_assignments a
+                JOIN slots s ON s.id=a.slot_id JOIN doctors d ON d.id=s.doctor_id
+                WHERE d.clinic_id=? AND s.ends_at>?""",
+                (clinic_id, timestamp(datetime.now(UTC))),
+            )
+            for start, end in active:
+                if not data.contains(datetime.fromisoformat(start), datetime.fromisoformat(end)):
+                    raise ConflictError("Новые часы исключают существующее назначение.")
+            db.execute(
+                "UPDATE clinics SET opens_min=?,closes_min=? WHERE id=?",
+                (data.minutes(data.opens_at), data.minutes(data.closes_at), clinic_id),
+            )
+        return data
+
+    def list_departments(self, clinic_id: int) -> list[m.Department]:
+        with self._connect() as db:
+            clinic_hours(db, clinic_id)
+            return [
+                m.Department(**dict(row))
+                for row in db.execute(
+                    "SELECT id,clinic_id,name FROM departments WHERE clinic_id=? ORDER BY id",
+                    (clinic_id,),
+                )
+            ]
+
+    def create_department(self, clinic_id: int, data: m.DepartmentInput) -> m.Department:
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            clinic_hours(db, clinic_id)
+            row = db.execute(
+                """INSERT INTO departments(clinic_id,name,name_key) VALUES (?,?,?)
+                ON CONFLICT(clinic_id,name_key) DO NOTHING RETURNING id""",
+                (clinic_id, data.name, data.name.casefold()),
+            ).fetchone()
+            if row is None:
+                raise ConflictError("Отделение с таким названием уже существует.")
+            return m.Department(id=row[0], clinic_id=clinic_id, name=data.name)
+
+    def create_room(self, department_id: int, data: m.RoomInput) -> m.Room:
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            find_department(db, department_id)
+            row = db.execute(
+                """INSERT INTO rooms(department_id,number,number_key) VALUES(?,?,?)
+                ON CONFLICT(department_id,number_key) DO NOTHING RETURNING id""",
+                (department_id, data.number, data.number.casefold()),
+            ).fetchone()
+            if row is None:
+                raise ConflictError("В отделении уже есть кабинет с таким номером.")
+            db.executemany(
+                "INSERT INTO room_specialties(room_id,specialty,specialty_key) VALUES(?,?,?)",
+                [(row[0], v, v.casefold()) for v in data.specialties],
+            )
+            return m.Room(id=row[0], department_id=department_id, **data.model_dump())
+
+    def get_department(self, department_id: int, day: date) -> m.DepartmentView:
+        with self._connect() as db:
+            db.execute("BEGIN")
+            department = find_department(db, department_id)
+            rooms = {}
+            for row in db.execute(
+                """SELECT r.id,r.number,rs.specialty FROM rooms r
+                JOIN room_specialties rs ON rs.room_id=r.id
+                WHERE r.department_id=? ORDER BY r.id,rs.rowid""",
+                (department_id,),
+            ):
+                key = row["id"]
+                if key not in rooms:
+                    rooms[key] = dict(
+                        id=key,
+                        number=row["number"],
+                        department_id=department_id,
+                        specialties=[],
+                        assignments=[],
+                    )
+                rooms[key]["specialties"].append(row["specialty"])
+            for row in db.execute(
+                """SELECT a.room_id,a.slot_id,s.doctor_id,s.starts_at,s.ends_at,
+                d.full_name,d.specialty FROM rooms r JOIN room_assignments a ON a.room_id=r.id
+                JOIN slots s ON s.id=a.slot_id JOIN doctors d ON d.id=s.doctor_id
+                WHERE r.department_id=? AND s.starts_at>=? AND s.starts_at<? ORDER BY s.starts_at""",
+                (department_id, *day_bounds(day)),
+            ):
+                key = row["room_id"]
+                rooms[key]["assignments"].append(assignment_from(row, key))
+            return m.DepartmentView(**department.model_dump(), date=day, rooms=list(rooms.values()))
+
+    def assign_slot(self, room_id: int, slot_id: int) -> tuple[int, m.Assignment]:
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            room = db.execute(
+                """SELECT r.department_id,p.clinic_id FROM rooms r
+                JOIN departments p ON p.id=r.department_id WHERE r.id=?""",
+                (room_id,),
+            ).fetchone()
+            if room is None:
+                raise NotFoundError("Кабинет не найден.")
+            slot = db.execute(
+                """SELECT s.id AS slot_id,s.doctor_id,s.starts_at,s.ends_at,
+                d.clinic_id,d.full_name,d.specialty FROM slots s
+                JOIN doctors d ON d.id=s.doctor_id WHERE s.id=?""",
+                (slot_id,),
+            ).fetchone()
+            if slot is None:
+                raise NotFoundError("Слот не найден.")
+            if room["clinic_id"] != slot["clinic_id"]:
+                raise ConflictError("Врач работает в другой поликлинике.")
+            if not db.execute(
+                "SELECT 1 FROM room_specialties WHERE room_id=? AND specialty_key=?",
+                (room_id, slot["specialty"].strip().casefold()),
+            ).fetchone():
+                raise ConflictError("Специальность врача не подходит кабинету.")
+            item = assignment_from(slot, room_id)
+            start, end = item.starts_at, item.ends_at
+            if (
+                start <= datetime.now(UTC)
+                or end - start != m.SLOT_DURATION
+                or start.minute % 30
+                or start.second
+                or start.microsecond
+            ):
+                raise ConflictError("Нужен будущий получасовой слот на границе получаса.")
+            self._check_assignment(db, item)
+            if not clinic_hours(db, room["clinic_id"]).contains(start, end):
+                raise ConflictError("Слот выходит за рабочие часы поликлиники.")
+            db.execute(
+                "INSERT INTO room_assignments(slot_id,room_id) VALUES(?,?)", (slot_id, room_id)
+            )
+            return room["department_id"], item
+
+    @staticmethod
+    def _check_assignment(db: sqlite3.Connection, item: m.Assignment) -> None:
+        if db.execute(
+            "SELECT 1 FROM room_assignments WHERE slot_id=? AND room_id=?",
+            (item.slot_id, item.room_id),
+        ).fetchone():
+            raise ConflictError("Слот уже назначен в этот кабинет.")
+        # Check overlap before the daily restriction to preserve P1 precedence.
+        bounds = timestamp(item.ends_at), timestamp(item.starts_at)
+        if db.execute(
+            """SELECT 1 FROM slots s JOIN room_assignments a ON a.slot_id=s.id
+            WHERE s.doctor_id=? AND a.room_id<>? AND s.starts_at<? AND s.ends_at>?""",
+            (item.doctor_id, item.room_id, *bounds),
+        ).fetchone():
+            raise ConflictError("Врач уже принимает в другом кабинете в это время.")
+        if db.execute(
+            """SELECT 1 FROM room_assignments a JOIN slots s ON s.id=a.slot_id
+            WHERE a.room_id=? AND s.doctor_id<>? AND s.starts_at<? AND s.ends_at>?""",
+            (item.room_id, item.doctor_id, *bounds),
+        ).fetchone():
+            raise ConflictError("Кабинет занят другим врачом в это время.")
+        if db.execute(
+            """SELECT 1 FROM slots s JOIN room_assignments a ON a.slot_id=s.id
+            WHERE s.doctor_id=? AND a.room_id<>? AND s.starts_at>=? AND s.starts_at<?""",
+            (item.doctor_id, item.room_id, *day_bounds(item.starts_at.date())),
+        ).fetchone():
+            raise ConflictError("На эту дату врачу уже назначен другой кабинет.")

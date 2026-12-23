@@ -231,3 +231,85 @@ class PatientCard(BaseModel):
     patient: Patient
     appointments: list[Appointment]
     lab_results: list[LabResult]
+
+
+Label = Annotated[str, Field(min_length=1, max_length=NAME_MAX_LENGTH)]
+
+
+class Hours(InputModel):
+    opens_at: str = Field(pattern=r"^([01][0-9]|2[0-3]):(00|30)$")
+    closes_at: str = Field(pattern=r"^(([01][0-9]|2[0-3]):(00|30)|24:00)$")
+
+    @model_validator(mode="after")
+    def ordered(self) -> "Hours":
+        if self.opens_at >= self.closes_at:
+            raise ValueError("Закрытие должно быть позже открытия.")
+        return self
+
+    @staticmethod
+    def minutes(value: str) -> int:
+        return int(value[:2]) * 60 + int(value[3:])
+
+    @classmethod
+    def from_minutes(cls, opening: int, closing: int) -> "Hours":
+        def clock(m: int) -> str:
+            return f"{m // 60:02}:{m % 60:02}"
+
+        return cls(opens_at=clock(opening), closes_at=clock(closing))
+
+    def contains(self, start: datetime, end: datetime) -> bool:
+        midnight = datetime.combine(
+            start.astimezone(LOCAL_TIMEZONE).date(), time.min, LOCAL_TIMEZONE
+        )
+        return midnight + timedelta(
+            minutes=self.minutes(self.opens_at)
+        ) <= start and end <= midnight + timedelta(minutes=self.minutes(self.closes_at))
+
+
+class DepartmentInput(InputModel):
+    name: Label
+
+
+class Department(DepartmentInput):
+    id: EntityId
+    clinic_id: EntityId
+
+
+class RoomInput(InputModel):
+    number: Label
+    specialties: list[Label] = Field(min_length=1)
+
+    @field_validator("specialties")
+    @classmethod
+    def distinct(cls, values: list[str]) -> list[str]:
+        if any("\x00" in v for v in values) or len({v.casefold() for v in values}) != len(values):
+            raise ValueError("Укажите разные специальности без нулевых символов.")
+        return values
+
+
+class Room(RoomInput):
+    id: EntityId
+    department_id: EntityId
+
+
+class AssignmentInput(InputModel):
+    slot_id: EntityId = Field(strict=True)
+
+
+class Assignment(BaseModel):
+    slot_id: EntityId
+    room_id: EntityId
+    doctor_id: EntityId
+    full_name: str
+    specialty: str
+    starts_at: datetime
+    ends_at: datetime
+
+
+class RoomView(Room):
+    assignments: list[Assignment]
+
+
+class DepartmentView(Department):
+    day: date = Field(alias="date")
+    rooms: list[RoomView]

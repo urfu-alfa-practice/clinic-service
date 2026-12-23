@@ -315,7 +315,15 @@ def test_existing_operations_match_app(design_check: ModuleType, client: TestCli
         for method in item
         if method in design_check.METHODS
     }
-    assert actual == set(design_check.EXISTING_OPERATIONS)
+    department_operations = {
+        ("put", "/api/clinics/{}/working-hours"),
+        ("get", "/api/clinics/{}/departments"),
+        ("post", "/api/clinics/{}/departments"),
+        ("get", "/api/departments/{}"),
+        ("post", "/api/departments/{}/rooms"),
+        ("post", "/api/rooms/{}/assignments"),
+    }
+    assert actual == set(design_check.EXISTING_OPERATIONS) | department_operations
 
 
 def test_spec_template_is_parseable_and_leads_to_right_version() -> None:

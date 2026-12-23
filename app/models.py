@@ -11,7 +11,34 @@ NAME_MAX_LENGTH = 120
 NOTE_MAX_LENGTH = 4000
 SLOT_DURATION = timedelta(minutes=30)
 SCHEDULE_START_IN_PAST = "Рабочий интервал должен начинаться в будущем."
+MINUTES_PER_DAY = 24 * 60
+DEFAULT_OPENS_AT_MINUTE = 9 * 60
+DEFAULT_CLOSES_AT_MINUTE = 18 * 60
+ROOM_SPECIALIZATIONS_MAX = 20
 EntityId = Annotated[int, Field(ge=1, le=2**63 - 1)]
+Specialization = Annotated[str, Field(min_length=1, max_length=NAME_MAX_LENGTH)]
+
+
+def parse_working_minutes(value: str) -> int:
+    """Переводит ЧЧ:ММ по МСК в минуты от полуночи; допустимы получасовые границы."""
+    if (
+        not isinstance(value, str)
+        or len(value) != 5
+        or value[2] != ":"
+        or not value[:2].isascii()
+        or not value[:2].isdigit()
+        or not value[3:].isascii()
+        or not value[3:].isdigit()
+    ):
+        raise ValueError("Укажите время в формате ЧЧ:ММ, кратное получасу.")
+    hours, minutes = int(value[:2]), int(value[3:])
+    if not (0 <= hours <= 23 and minutes in (0, 30)):
+        raise ValueError("Укажите время в формате ЧЧ:ММ, кратное получасу.")
+    return hours * 60 + minutes
+
+
+def format_working_minutes(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
 def local_today() -> date:
@@ -231,3 +258,119 @@ class PatientCard(BaseModel):
     patient: Patient
     appointments: list[Appointment]
     lab_results: list[LabResult]
+
+
+class WorkingHoursUpdate(InputModel):
+    opens_at: str
+    closes_at: str
+
+    @field_validator("opens_at", "closes_at")
+    @classmethod
+    def validate_clock(cls, value: str) -> str:
+        parse_working_minutes(value)
+        return value
+
+    @property
+    def opens_at_minute(self) -> int:
+        return parse_working_minutes(self.opens_at)
+
+    @property
+    def closes_at_minute(self) -> int:
+        return parse_working_minutes(self.closes_at)
+
+    @model_validator(mode="after")
+    def validate_order(self) -> "WorkingHoursUpdate":
+        if self.opens_at_minute >= self.closes_at_minute:
+            raise ValueError("Окончание рабочих часов должно быть позже начала.")
+        return self
+
+
+class WorkingHours(BaseModel):
+    clinic_id: EntityId
+    opens_at: str
+    closes_at: str
+
+
+class DepartmentCreate(InputModel):
+    name: str = Field(min_length=1, max_length=NAME_MAX_LENGTH)
+
+
+class Department(BaseModel):
+    id: EntityId
+    clinic_id: EntityId
+    name: str
+
+
+class RoomCreate(InputModel):
+    name: str = Field(min_length=1, max_length=NAME_MAX_LENGTH)
+    specializations: list[Specialization] = Field(min_length=1, max_length=ROOM_SPECIALIZATIONS_MAX)
+
+    @field_validator("specializations", mode="before")
+    @classmethod
+    def normalize_specializations(cls, value: object) -> object:
+        if not isinstance(value, list):
+            return value
+        result: list[object] = []
+        seen: set[str] = set()
+        for item in value:
+            if isinstance(item, str):
+                if "\x00" in item:
+                    raise ValueError("Нулевой символ в тексте недопустим.")
+                item = item.strip()
+                if not item:
+                    raise ValueError("Специализация кабинета не может быть пустой.")
+                if len(item) > NAME_MAX_LENGTH:
+                    raise ValueError("Специализация кабинета длиннее 120 символов.")
+                if item in seen:
+                    raise ValueError("Специализации кабинета не должны повторяться.")
+                seen.add(item)
+            result.append(item)
+        return result
+
+
+class Room(BaseModel):
+    id: EntityId
+    department_id: EntityId
+    name: str
+    specializations: list[str]
+
+
+class RoomAssignmentCreate(InputModel):
+    slot_id: EntityId
+
+
+class RoomAssignment(BaseModel):
+    id: EntityId
+    room_id: EntityId
+    doctor_id: EntityId
+    slot_id: EntityId
+    starts_at: datetime
+    ends_at: datetime
+
+
+class AssignedSlot(BaseModel):
+    assignment_id: EntityId
+    slot_id: EntityId
+    starts_at: datetime
+    ends_at: datetime
+
+
+class RoomDoctor(BaseModel):
+    id: EntityId
+    full_name: str
+    specialty: str
+    slots: list[AssignedSlot]
+
+
+class RoomInDepartment(BaseModel):
+    id: EntityId
+    name: str
+    specializations: list[str]
+    doctors: list[RoomDoctor]
+
+
+class DepartmentDetails(BaseModel):
+    id: EntityId
+    clinic_id: EntityId
+    name: str
+    rooms: list[RoomInDepartment]

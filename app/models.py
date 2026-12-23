@@ -4,7 +4,15 @@ from datetime import UTC, date, datetime, time, timedelta, timezone
 from enum import StrEnum
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    computed_field,
+    field_validator,
+    model_validator,
+)
 
 LOCAL_TIMEZONE = timezone(timedelta(hours=3), name="МСК")
 NAME_MAX_LENGTH = 120
@@ -12,10 +20,18 @@ NOTE_MAX_LENGTH = 4000
 SLOT_DURATION = timedelta(minutes=30)
 SCHEDULE_START_IN_PAST = "Рабочий интервал должен начинаться в будущем."
 EntityId = Annotated[int, Field(ge=1, le=2**63 - 1)]
+LocalHalfHour = Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):(?:00|30)$")]
+SpecialtyName = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)
+]
 
 
 def local_today() -> date:
     return datetime.now(LOCAL_TIMEZONE).date()
+
+
+def label_key(value: str) -> str:
+    return value.strip().casefold()
 
 
 class InputModel(BaseModel):
@@ -68,6 +84,87 @@ class Doctor(BaseModel):
     clinic_id: EntityId
     full_name: str
     specialty: str
+
+
+class WorkingDay(InputModel):
+    weekday: Annotated[int, Field(strict=True, ge=1, le=7)]
+    opens_at: LocalHalfHour
+    closes_at: LocalHalfHour
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> "WorkingDay":
+        if self.opens_at >= self.closes_at:
+            raise ValueError("Закрытие должно быть позже открытия.")
+        return self
+
+
+class WorkingHours(InputModel):
+    days: list[WorkingDay] = Field(max_length=7)
+
+    @field_validator("days")
+    @classmethod
+    def validate_weekdays(cls, days: list[WorkingDay]) -> list[WorkingDay]:
+        if len({day.weekday for day in days}) != len(days):
+            raise ValueError("День недели можно указать только один раз.")
+        return days
+
+
+class DepartmentCreate(InputModel):
+    name: str = Field(min_length=1, max_length=NAME_MAX_LENGTH)
+
+
+class Department(BaseModel):
+    id: EntityId
+    clinic_id: EntityId
+    name: str
+
+
+class RoomCreate(InputModel):
+    number: str = Field(min_length=1, max_length=32)
+    specialties: list[SpecialtyName] = Field(min_length=1)
+
+    @field_validator("specialties")
+    @classmethod
+    def validate_specialties(cls, specialties: list[str]) -> list[str]:
+        for specialty in specialties:
+            cls.reject_null_character(specialty)
+        if len({label_key(specialty) for specialty in specialties}) != len(specialties):
+            raise ValueError("Специализации кабинета должны быть уникальными.")
+        return specialties
+
+
+class Room(BaseModel):
+    id: EntityId
+    department_id: EntityId
+    number: str
+    specialties: list[str]
+
+
+class RoomAssignmentCreate(InputModel):
+    slot_id: Annotated[EntityId, Field(strict=True)]
+
+
+class AssignedDoctor(BaseModel):
+    id: EntityId
+    full_name: str
+    specialty: str
+
+
+class RoomAssignment(BaseModel):
+    slot_id: EntityId
+    room_id: EntityId
+    doctor: AssignedDoctor
+    starts_at: datetime
+    ends_at: datetime
+
+
+class RoomWithAssignments(Room):
+    assignments: list[RoomAssignment]
+
+
+class DepartmentDetail(Department):
+    date: date
+    rooms: list[RoomWithAssignments]
 
 
 class ScheduleIntervalCreate(InputModel):

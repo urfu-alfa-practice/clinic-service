@@ -18,7 +18,7 @@ from app.models import (
     VisitComplete,
     local_today,
 )
-from app.repository import SCHEMA, ClinicRepository, timestamp
+from app.repository import SCHEDULE_INTERVALS_SCHEMA, SCHEMA, ClinicRepository, timestamp
 
 
 def test_concurrent_bookings_for_one_slot(repository: ClinicRepository) -> None:
@@ -180,7 +180,7 @@ def test_migration_preserves_existing_data_and_schedule_booking(tmp_path: Path) 
 
     with TestClient(create_app(repository.database_path, demo=True)):
         with repository._connect() as connection:
-            assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+            assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
         assert repository.list_slots(1, day) == previous_slots
         assert repository.list_appointments() == previous_appointments
         repository.create_schedule_interval(
@@ -197,6 +197,71 @@ def test_migration_preserves_existing_data_and_schedule_booking(tmp_path: Path) 
     assert repository.list_appointments() == previous_appointments
     slot = new_slots[0]
     assert repository.book(AppointmentCreate(slot_id=slot.id, patient_id=1)).slot_id == slot.id
+
+
+def test_v2_migration_preserves_data_and_respects_intentionally_empty_hours(tmp_path: Path) -> None:
+    path = tmp_path / "v2.sqlite3"
+    repository = ClinicRepository(path)
+    today = local_today()
+    with repository._connect() as connection:
+        connection.executescript(SCHEMA + SCHEDULE_INTERVALS_SCHEMA + "PRAGMA user_version = 2;")
+        populate_demo(connection, today=today)
+    tomorrow = today + timedelta(days=1)
+    repository.create_schedule_interval(
+        ScheduleIntervalCreate(
+            clinic_id=1, doctor_id=1, date=tomorrow, start_time="11:00", end_time="11:30"
+        )
+    )
+    legacy_tables = (
+        "clinics",
+        "doctors",
+        "patients",
+        "slots",
+        "appointments",
+        "schedule_intervals",
+        "lab_results",
+    )
+
+    def legacy_data() -> dict:
+        with repository._connect() as connection:
+            return {
+                table: [
+                    tuple(row)
+                    for row in connection.execute(f"SELECT * FROM {table} ORDER BY rowid")
+                ]
+                for table in legacy_tables
+            }
+
+    before = legacy_data()
+    with TestClient(create_app(path, demo=True), base_url="http://127.0.0.1") as client:
+        with repository._connect() as connection:
+            assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+            assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert legacy_data() == before
+        expected = {
+            "days": [
+                {"weekday": day, "opens_at": "08:00", "closes_at": "20:00"} for day in range(1, 8)
+            ]
+        }
+        for clinic in before["clinics"]:
+            hours = client.get(f"/api/clinics/{clinic[0]}/working-hours")
+            assert hours.status_code == 200
+            assert hours.json() == expected
+        assert client.put("/api/clinics/1/working-hours", json={"days": []}).status_code == 200
+        department = client.post("/api/clinics/1/departments", json={"name": "Терапия"})
+        assert department.status_code == 201
+        room = client.post(
+            department.headers["Location"] + "/rooms",
+            json={"number": "101", "specialties": ["Терапевт"]},
+        )
+        assert room.status_code == 201
+
+    with TestClient(create_app(path, demo=True), base_url="http://127.0.0.1") as client:
+        assert client.get("/api/clinics/1/working-hours").json() == {"days": []}
+        assert client.get("/api/clinics/2/working-hours").json() == expected
+        assert client.get("/api/clinics/1/departments").json() == [department.json()]
+        assert client.get(room.headers["Location"]).json() == room.json()
+    assert legacy_data() == before
 
 
 def test_app_factory_does_not_create_files(tmp_path: Path) -> None:

@@ -315,7 +315,14 @@ def test_existing_operations_match_app(design_check: ModuleType, client: TestCli
         for method in item
         if method in design_check.METHODS
     }
-    assert actual == set(design_check.EXISTING_OPERATIONS)
+    contract_path = ROOT / "docs" / "design" / "departments.openapi.yaml"
+    contract = yaml.safe_load(contract_path.read_text(encoding="utf-8"))
+    new_operations = {
+        (operation.method, design_check.PATH_PARAMETER.sub("{}", operation.path))
+        for operation in design_check.read_operations(contract, {})
+    }
+    assert new_operations.isdisjoint(design_check.EXISTING_OPERATIONS)
+    assert actual == set(design_check.EXISTING_OPERATIONS) | new_operations
 
 
 def test_spec_template_is_parseable_and_leads_to_right_version() -> None:

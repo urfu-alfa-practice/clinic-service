@@ -188,6 +188,35 @@ python .github/scripts/round3_check.py check \
 посмотреть после обновления страницы. В IDE выберите интерпретатор из `.venv`,
 модуль запуска `app` и рабочую папку проекта.
 
+### Управление отделениями через API
+
+Запустите `.venv/bin/python -m app --demo --db data/round3-demo.sqlite3` и откройте Swagger UI на
+`http://127.0.0.1:8000/docs`. На Windows используйте `.venv\Scripts\python.exe`.
+
+1. Выполните `GET /api/clinics/1/working-hours` и передайте полученный график в
+   `PUT /api/clinics/1/working-hours`, задав для выбранного дня 09:00–17:00.
+   Запрос заменяет всю неделю. Пропущенный день считается закрытым.
+2. Отправьте `{"name":"Терапевтическое отделение"}` в
+   `POST /api/clinics/1/departments` и найдите созданное отделение в
+   `GET /api/clinics/1/departments`.
+3. Создайте кабинет запросом `POST /api/clinics/1/departments/{department_id}/rooms`
+   с телом `{"number":"101","specialties":["Терапевт"]}`.
+4. Получите будущий слот терапевта в выбранную дату по МСК через
+   `GET /api/slots?clinic_id=1&date=YYYY-MM-DD`. Возьмите ID слота
+   на 09:00 и передайте его в теле `{"slot_id":…}` запроса
+   `POST /api/clinics/1/departments/{department_id}/rooms/{room_id}/assignments`.
+5. Откройте `GET /api/clinics/1/departments/{department_id}?date=YYYY-MM-DD`.
+   В кабинете 101 видны данные врача и время приёма в UTC.
+
+Сценарии API работают на временной SQLite и запускаются одной командой:
+
+```sh
+.venv/bin/python -m pytest tests/test_departments_api.py
+```
+
+Для показа успешного пути запустите ту же команду с `-k test_s1`.
+Полный контракт и таблица сценариев находятся в [docs/design](docs/design/departments.md).
+
 ## Структура
 
 | Файл | Назначение |

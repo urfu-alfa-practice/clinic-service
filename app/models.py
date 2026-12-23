@@ -2,9 +2,18 @@
 
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    computed_field,
+    field_validator,
+    model_validator,
+)
 
 LOCAL_TIMEZONE = timezone(timedelta(hours=3), name="МСК")
 NAME_MAX_LENGTH = 120
@@ -18,15 +27,36 @@ def local_today() -> date:
     return datetime.now(LOCAL_TIMEZONE).date()
 
 
+def parse_calendar_day(value: object) -> date:
+    if type(value) is date:
+        return value
+    if isinstance(value, str):
+        try:
+            day = date.fromisoformat(value)
+        except ValueError:
+            pass
+        else:
+            if day.isoformat() == value:
+                return day
+    raise ValueError("Укажите существующую дату.")
+
+
+CalendarDay = Annotated[date, BeforeValidator(parse_calendar_day)]
+
+
+def reject_null_character(value: str) -> str:
+    if "\x00" in value:
+        raise ValueError("Нулевой символ в тексте недопустим.")
+    return value
+
+
 class InputModel(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
     @field_validator("*", mode="before")
     @classmethod
     def reject_null_character(cls, value: object) -> object:
-        if isinstance(value, str) and "\x00" in value:
-            raise ValueError("Нулевой символ в тексте недопустим.")
-        return value
+        return reject_null_character(value) if isinstance(value, str) else value
 
 
 class PatientCreate(InputModel):
@@ -70,29 +100,94 @@ class Doctor(BaseModel):
     specialty: str
 
 
+Name = Annotated[str, Field(min_length=1, max_length=NAME_MAX_LENGTH)]
+RoomNumber = Annotated[str, Field(min_length=1, max_length=30)]
+Specialty = Annotated[Name, AfterValidator(reject_null_character)]
+LocalTime = Annotated[str, Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")]
+
+
+def specialty_key(value: str) -> str:
+    return value.strip().casefold()
+
+
+class WorkingHoursInput(InputModel):
+    opens_at: LocalTime
+    closes_at: LocalTime
+
+    @model_validator(mode="after")
+    def validate_order(self) -> "WorkingHoursInput":
+        if self.opens_at >= self.closes_at:
+            raise ValueError("Открытие должно быть раньше закрытия в пределах одной даты.")
+        return self
+
+
+class WorkingHours(BaseModel):
+    opens_at: LocalTime
+    closes_at: LocalTime
+    timezone: Literal["+03:00"]
+
+
+class DepartmentCreate(InputModel):
+    name: Name
+
+
+class Department(BaseModel):
+    id: EntityId
+    clinic_id: EntityId
+    name: Name
+
+
+class RoomCreate(InputModel):
+    number: RoomNumber
+    specialties: list[Specialty] = Field(min_length=1)
+
+    @field_validator("specialties")
+    @classmethod
+    def validate_specialties(cls, values: list[str]) -> list[str]:
+        if len({specialty_key(value) for value in values}) != len(values):
+            raise ValueError("Укажите каждую специализацию один раз.")
+        return values
+
+
+class Room(BaseModel):
+    id: EntityId
+    department_id: EntityId
+    number: RoomNumber
+    specialties: list[Name] = Field(min_length=1)
+
+
+class RoomAssignmentCreate(InputModel):
+    slot_id: EntityId = Field(strict=True)
+
+
+class RoomAssignment(BaseModel):
+    slot_id: EntityId
+    room_id: EntityId
+    doctor_id: EntityId
+    doctor_name: Name
+    specialty: Name
+    starts_at: datetime
+    ends_at: datetime
+
+
+class RoomWithAssignments(Room):
+    assignments: list[RoomAssignment]
+
+
+class DepartmentDetails(Department):
+    day: date = Field(serialization_alias="date")
+    working_hours: WorkingHours
+    rooms: list[RoomWithAssignments]
+
+
 class ScheduleIntervalCreate(InputModel):
     clinic_id: EntityId
     doctor_id: EntityId
-    day: date = Field(alias="date")
+    day: CalendarDay = Field(alias="date")
     start_time: time
     end_time: time
     break_start: time | None = None
     break_end: time | None = None
-
-    @field_validator("day", mode="before")
-    @classmethod
-    def parse_day(cls, value: object) -> date:
-        if type(value) is date:
-            return value
-        if isinstance(value, str):
-            try:
-                day = date.fromisoformat(value)
-            except ValueError:
-                pass
-            else:
-                if day.isoformat() == value:
-                    return day
-        raise ValueError("Укажите существующую дату.")
 
     @field_validator("start_time", "end_time", "break_start", "break_end", mode="before")
     @classmethod

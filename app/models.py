@@ -9,13 +9,47 @@ from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validat
 LOCAL_TIMEZONE = timezone(timedelta(hours=3), name="МСК")
 NAME_MAX_LENGTH = 120
 NOTE_MAX_LENGTH = 4000
+ROOM_NUMBER_MAX_LENGTH = 30
 SLOT_DURATION = timedelta(minutes=30)
+DEFAULT_OPENS_AT = "08:00"
+DEFAULT_CLOSES_AT = "20:00"
+WORKING_TIME_FORMAT_ERROR = "Укажите время в формате ЧЧ:ММ, кратное 30 минутам."
 SCHEDULE_START_IN_PAST = "Рабочий интервал должен начинаться в будущем."
 EntityId = Annotated[int, Field(ge=1, le=2**63 - 1)]
 
 
 def local_today() -> date:
     return datetime.now(LOCAL_TIMEZONE).date()
+
+
+def parse_working_time(value: str) -> time:
+    if len(value) != 5:
+        raise ValueError(WORKING_TIME_FORMAT_ERROR)
+    try:
+        parsed = time.fromisoformat(value)
+    except ValueError:
+        raise ValueError(WORKING_TIME_FORMAT_ERROR) from None
+    if (
+        parsed.isoformat(timespec="minutes") != value
+        or parsed.minute not in (0, 30)
+        or parsed.second
+        or parsed.microsecond
+        or parsed.tzinfo is not None
+    ):
+        raise ValueError(WORKING_TIME_FORMAT_ERROR)
+    return parsed
+
+
+def slot_fits_working_hours(
+    starts_at: datetime, ends_at: datetime, opens_at: str, closes_at: str
+) -> bool:
+    local_start = starts_at.astimezone(LOCAL_TIMEZONE)
+    local_end = ends_at.astimezone(LOCAL_TIMEZONE)
+    if local_start.date() != local_end.date():
+        return False
+    opens = parse_working_time(opens_at)
+    closes = parse_working_time(closes_at)
+    return opens <= local_start.time() and local_end.time() <= closes
 
 
 class InputModel(BaseModel):
@@ -160,6 +194,85 @@ class ScheduleIntervalCreate(InputModel):
                 slots.append((start, next_start))
                 start = next_start
         return slots
+
+
+class WorkingHoursUpdate(InputModel):
+    opens_at: str
+    closes_at: str
+
+    @field_validator("opens_at", "closes_at", mode="before")
+    @classmethod
+    def validate_time(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError(WORKING_TIME_FORMAT_ERROR)
+        parse_working_time(value)
+        return value
+
+    @model_validator(mode="after")
+    def validate_order(self) -> "WorkingHoursUpdate":
+        if self.opens_at >= self.closes_at:
+            raise ValueError("Время открытия должно быть раньше времени закрытия.")
+        return self
+
+
+class ClinicWorkingHours(BaseModel):
+    clinic_id: EntityId
+    opens_at: str
+    closes_at: str
+
+
+class DepartmentCreate(InputModel):
+    name: str = Field(min_length=1, max_length=NAME_MAX_LENGTH)
+
+
+class Department(BaseModel):
+    id: EntityId
+    clinic_id: EntityId
+    name: str
+
+
+class RoomCreate(InputModel):
+    number: str = Field(min_length=1, max_length=ROOM_NUMBER_MAX_LENGTH)
+    specialty: str = Field(min_length=1, max_length=NAME_MAX_LENGTH)
+
+
+class Room(BaseModel):
+    id: EntityId
+    department_id: EntityId
+    number: str
+    specialty: str
+
+
+class AssignmentCreate(InputModel):
+    slot_id: EntityId
+
+
+class RoomAssignment(BaseModel):
+    id: EntityId
+    room_id: EntityId
+    department_id: EntityId
+    clinic_id: EntityId
+    doctor_id: EntityId
+    doctor_name: str
+    doctor_specialty: str
+    slot_id: EntityId
+    starts_at: datetime
+    ends_at: datetime
+
+
+class RoomDetail(Room):
+    assignments: list[RoomAssignment]
+
+
+class DepartmentRoom(BaseModel):
+    id: EntityId
+    number: str
+    specialty: str
+    assignments: list[RoomAssignment]
+
+
+class DepartmentDetail(Department):
+    rooms: list[DepartmentRoom]
 
 
 class Slot(BaseModel):

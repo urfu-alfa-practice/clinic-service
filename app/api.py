@@ -8,14 +8,23 @@ from fastapi import APIRouter, Query, Response
 from app.models import (
     Appointment,
     AppointmentCreate,
+    AssignmentCreate,
     Clinic,
+    Department,
+    DepartmentCreate,
+    DepartmentDetails,
     Doctor,
     EntityId,
     Patient,
     PatientCard,
     PatientCreate,
+    Room,
+    RoomAssignment,
+    RoomCreate,
     Slot,
     VisitComplete,
+    WorkingHours,
+    WorkingHoursUpdate,
 )
 from app.repository import ClinicRepository
 
@@ -82,5 +91,81 @@ def create_api_router(repository: ClinicRepository) -> APIRouter:
     )
     def complete(appointment_id: EntityId, data: VisitComplete) -> Appointment:
         return repository.complete(appointment_id, data)
+
+    @router.get(
+        "/clinics/{clinic_id}/working-hours",
+        tags=["Отделения"],
+        summary="Рабочие часы поликлиники",
+        operation_id="getClinicWorkingHours",
+    )
+    def get_clinic_working_hours(clinic_id: EntityId) -> WorkingHours:
+        return repository.get_working_hours(clinic_id)
+
+    @router.put(
+        "/clinics/{clinic_id}/working-hours",
+        tags=["Отделения"],
+        summary="Задать рабочие часы поликлиники",
+        operation_id="setClinicWorkingHours",
+    )
+    def set_clinic_working_hours(clinic_id: EntityId, data: WorkingHoursUpdate) -> WorkingHours:
+        return repository.set_working_hours(clinic_id, data)
+
+    @router.get(
+        "/clinics/{clinic_id}/departments",
+        tags=["Отделения"],
+        summary="Список отделений поликлиники",
+        operation_id="listDepartments",
+    )
+    def list_departments(clinic_id: EntityId) -> list[Department]:
+        return repository.list_departments(clinic_id)
+
+    @router.post(
+        "/clinics/{clinic_id}/departments",
+        status_code=201,
+        tags=["Отделения"],
+        summary="Добавить отделение в поликлинику",
+        operation_id="addDepartment",
+    )
+    def add_department(
+        clinic_id: EntityId, data: DepartmentCreate, response: Response
+    ) -> Department:
+        department = repository.add_department(clinic_id, data)
+        response.headers["Location"] = f"/api/departments/{department.id}"
+        return department
+
+    @router.get(
+        "/departments/{department_id}",
+        tags=["Отделения"],
+        summary="Отделение с кабинетами и принимающими врачами",
+        operation_id="getDepartment",
+    )
+    def get_department(department_id: EntityId) -> DepartmentDetails:
+        return repository.get_department(department_id)
+
+    @router.post(
+        "/departments/{department_id}/rooms",
+        status_code=201,
+        tags=["Отделения"],
+        summary="Добавить кабинет в отделение",
+        operation_id="addRoom",
+    )
+    def add_room(department_id: EntityId, data: RoomCreate, response: Response) -> Room:
+        room = repository.add_room(department_id, data)
+        response.headers["Location"] = f"/api/rooms/{room.id}"
+        return room
+
+    @router.post(
+        "/rooms/{room_id}/assignments",
+        status_code=201,
+        tags=["Отделения"],
+        summary="Назначить врача в кабинет на слот из его расписания",
+        operation_id="assignDoctorToRoom",
+    )
+    def assign_doctor_to_room(
+        room_id: EntityId, data: AssignmentCreate, response: Response
+    ) -> RoomAssignment:
+        assignment = repository.assign_doctor_to_room(room_id, data)
+        response.headers["Location"] = f"/api/room-assignments/{assignment.id}"
+        return assignment
 
     return router

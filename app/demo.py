@@ -41,6 +41,13 @@ def populate_demo(connection: sqlite3.Connection, *, today: date) -> None:
             for number in range(1, 6)
         ],
     )
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'clinic_working_hours'"
+    ).fetchone():
+        connection.executemany(
+            "INSERT INTO clinic_working_hours (clinic_id, opens_at, closes_at) VALUES (?, ?, ?)",
+            [(number, "09:00", "18:00") for number in range(1, 6)],
+        )
     doctors = []
     for clinic_id in range(1, 6):
         for offset, specialty in enumerate(("Терапевт", "Кардиолог")):

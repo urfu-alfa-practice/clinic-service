@@ -34,6 +34,8 @@ def field_errors(error: ValidationError) -> dict[str, str]:
             message = str(item["ctx"]["error"])
         elif field == "birth_date":
             message = "Укажите существующую дату рождения."
+        elif field == "date":
+            message = "Укажите существующую дату."
         elif field == "patient_id":
             message = "Выберите пациента из списка."
         elif field == "clinic_id":

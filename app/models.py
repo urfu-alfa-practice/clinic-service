@@ -231,3 +231,80 @@ class PatientCard(BaseModel):
     patient: Patient
     appointments: list[Appointment]
     lab_results: list[LabResult]
+
+
+Label = Annotated[str, Field(min_length=1, max_length=120, pattern=r"\S")]
+Clock = Annotated[str, Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")]
+
+
+class Hours(InputModel):
+    opens_at: Clock
+    closes_at: Clock
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if self.opens_at >= self.closes_at:
+            raise ValueError("Закрытие должно быть позже открытия.")
+        return self
+
+
+class DepartmentCreate(InputModel):
+    name: Label
+
+
+class Department(DepartmentCreate):
+    id: EntityId
+    clinic_id: EntityId
+
+
+class DepartmentList(BaseModel):
+    hours: Hours
+    departments: list[Department]
+
+
+class RoomCreate(InputModel):
+    number: Label
+    specialties: list[Label] = Field(min_length=1)
+
+    @field_validator("specialties")
+    @classmethod
+    def unique(cls, values):
+        if len({s.casefold() for s in values}) != len(values) or any("\x00" in s for s in values):
+            raise ValueError("Некорректный список специальностей.")
+        return values
+
+
+class Room(RoomCreate):
+    id: EntityId
+    department_id: EntityId
+
+
+class AssignmentCreate(InputModel):
+    slot_id: EntityId
+
+
+class Assignment(AssignmentCreate):
+    room_id: EntityId
+
+
+class Reception(BaseModel):
+    slot_id: EntityId
+    doctor_id: EntityId
+    doctor_name: str
+    specialty: str
+    starts_at: datetime
+    ends_at: datetime
+
+
+class RoomView(Room):
+    assignments: list[Reception]
+
+
+class DepartmentView(BaseModel):
+    department: Department
+    day: date = Field(alias="date")
+    rooms: list[RoomView]
+
+
+class DepartmentError(BaseModel):
+    detail: str

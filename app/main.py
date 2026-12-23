@@ -74,6 +74,10 @@ def create_app(database_path: Path | None = None, *, demo: bool = False) -> Fast
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, error: RequestValidationError) -> Response:
         if request.url.path.startswith("/api/"):
+            if "Отделения" in getattr(request.scope.get("route"), "tags", []):
+                return error_response(
+                    request, 422, "Проверьте адрес, дату и номера записей в запросе."
+                )
             return await request_validation_exception_handler(request, error)
         return error_response(request, 422, "Проверьте адрес, дату и номера записей в запросе.")
 

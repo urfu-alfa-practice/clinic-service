@@ -8,12 +8,22 @@ from fastapi import APIRouter, Query, Response
 from app.models import (
     Appointment,
     AppointmentCreate,
+    Assignment,
+    AssignmentCreate,
     Clinic,
+    Department,
+    DepartmentCreate,
+    DepartmentError,
+    DepartmentList,
+    DepartmentView,
     Doctor,
     EntityId,
+    Hours,
     Patient,
     PatientCard,
     PatientCreate,
+    Room,
+    RoomCreate,
     Slot,
     VisitComplete,
 )
@@ -82,5 +92,76 @@ def create_api_router(repository: ClinicRepository) -> APIRouter:
     )
     def complete(appointment_id: EntityId, data: VisitComplete) -> Appointment:
         return repository.complete(appointment_id, data)
+
+    departments = APIRouter(
+        tags=["Отделения"],
+        responses={404: {"model": DepartmentError}, 422: {"model": DepartmentError}},
+    )
+    created = {
+        201: {
+            "headers": {
+                "Location": {
+                    "description": "Адрес созданного ресурса",
+                    "schema": {"type": "string"},
+                }
+            }
+        },
+        409: {"model": DepartmentError},
+    }
+
+    @departments.get("/clinics/{clinic_id}/departments", operation_id="listDepartments")
+    def list_departments(clinic_id: EntityId) -> DepartmentList:
+        return repository.list_departments(clinic_id)
+
+    @departments.put(
+        "/clinics/{clinic_id}/hours",
+        operation_id="setClinicHours",
+        responses={409: {"model": DepartmentError}},
+    )
+    def set_hours(clinic_id: EntityId, data: Hours) -> Hours:
+        return repository.set_hours(clinic_id, data)
+
+    @departments.post(
+        "/clinics/{clinic_id}/departments",
+        operation_id="createDepartment",
+        status_code=201,
+        responses=created,
+    )
+    def create_department(
+        clinic_id: EntityId, data: DepartmentCreate, response: Response
+    ) -> Department:
+        item = repository.create_department(clinic_id, data)
+        response.headers["Location"] = f"/api/departments/{item.id}"
+        return item
+
+    @departments.post(
+        "/departments/{department_id}/rooms",
+        operation_id="createRoom",
+        status_code=201,
+        responses=created,
+    )
+    def create_room(department_id: EntityId, data: RoomCreate, response: Response) -> Room:
+        item = repository.create_room(department_id, data)
+        response.headers["Location"] = f"/api/rooms/{item.id}"
+        return item
+
+    @departments.post(
+        "/rooms/{room_id}/assignments",
+        operation_id="assignSlot",
+        status_code=201,
+        responses=created,
+    )
+    def assign_slot(room_id: EntityId, data: AssignmentCreate, response: Response) -> Assignment:
+        item = repository.assign_slot(room_id, data.slot_id)
+        response.headers["Location"] = f"/api/rooms/{room_id}/assignments/{item.slot_id}"
+        return item
+
+    @departments.get("/departments/{department_id}", operation_id="getDepartment")
+    def get_department(
+        department_id: EntityId, day: Annotated[date, Query(alias="date")]
+    ) -> DepartmentView:
+        return repository.get_department(department_id, day)
+
+    router.include_router(departments)
 
     return router

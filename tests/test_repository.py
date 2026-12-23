@@ -18,7 +18,7 @@ from app.models import (
     VisitComplete,
     local_today,
 )
-from app.repository import SCHEMA, ClinicRepository, timestamp
+from app.repository import SCHEDULE_INTERVALS_SCHEMA, SCHEMA, ClinicRepository, timestamp
 
 
 def test_concurrent_bookings_for_one_slot(repository: ClinicRepository) -> None:
@@ -180,7 +180,7 @@ def test_migration_preserves_existing_data_and_schedule_booking(tmp_path: Path) 
 
     with TestClient(create_app(repository.database_path, demo=True)):
         with repository._connect() as connection:
-            assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+            assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
         assert repository.list_slots(1, day) == previous_slots
         assert repository.list_appointments() == previous_appointments
         repository.create_schedule_interval(
@@ -197,6 +197,68 @@ def test_migration_preserves_existing_data_and_schedule_booking(tmp_path: Path) 
     assert repository.list_appointments() == previous_appointments
     slot = new_slots[0]
     assert repository.book(AppointmentCreate(slot_id=slot.id, patient_id=1)).slot_id == slot.id
+
+
+def test_migration_from_v2_adds_defaults_and_is_idempotent(tmp_path: Path) -> None:
+    repository = ClinicRepository(tmp_path / "v2.sqlite3")
+    today = local_today()
+    with repository._connect() as connection:
+        connection.executescript(SCHEMA + SCHEDULE_INTERVALS_SCHEMA + "PRAGMA user_version = 2;")
+        populate_demo(connection, today=today)
+    previous_slots = repository.list_slots(1, today + timedelta(days=1))
+    previous_appointments = repository.list_appointments()
+    with repository._connect() as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'departments'"
+            ).fetchone()
+            is None
+        )
+
+    repository.initialize()
+    expected_defaults = [
+        (1, "08:00", "20:00"),
+        (2, "08:00", "20:00"),
+        (3, "08:00", "20:00"),
+        (4, "08:00", "20:00"),
+        (5, "08:00", "20:00"),
+        (6, "09:00", "15:00"),
+    ]
+    with repository._connect() as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        for table in (
+            "clinic_working_hours",
+            "departments",
+            "rooms",
+            "room_specialties",
+            "room_assignments",
+        ):
+            assert (
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+                ).fetchone()
+                is not None
+            )
+        assert connection.execute("SELECT COUNT(*) FROM clinic_working_hours").fetchone()[0] == 30
+        for clinic_id in range(1, 6):
+            rows = connection.execute(
+                "SELECT weekday, opens_at, closes_at FROM clinic_working_hours"
+                " WHERE clinic_id = ? ORDER BY weekday",
+                (clinic_id,),
+            ).fetchall()
+            assert [tuple(row) for row in rows] == expected_defaults
+        assert connection.execute("SELECT COUNT(*) FROM room_assignments").fetchone()[0] == 0
+    assert repository.list_slots(1, today + timedelta(days=1)) == previous_slots
+    assert repository.list_appointments() == previous_appointments
+
+    repository.initialize()
+    with repository._connect() as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert connection.execute("SELECT COUNT(*) FROM clinic_working_hours").fetchone()[0] == 30
+        assert connection.execute("SELECT COUNT(*) FROM departments").fetchone()[0] == 0
+    assert repository.list_slots(1, today + timedelta(days=1)) == previous_slots
+    assert repository.list_appointments() == previous_appointments
 
 
 def test_app_factory_does_not_create_files(tmp_path: Path) -> None:

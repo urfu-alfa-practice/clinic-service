@@ -4,7 +4,15 @@ from datetime import UTC, date, datetime, time, timedelta, timezone
 from enum import StrEnum
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    computed_field,
+    field_validator,
+    model_validator,
+)
 
 LOCAL_TIMEZONE = timezone(timedelta(hours=3), name="МСК")
 NAME_MAX_LENGTH = 120
@@ -231,3 +239,190 @@ class PatientCard(BaseModel):
     patient: Patient
     appointments: list[Appointment]
     lab_results: list[LabResult]
+
+
+WORKING_TIME_ERROR = "Укажите время в формате ЧЧ:ММ с шагом 30 минут."
+ROOM_NUMBER_MAX_LENGTH = 20
+ID_ERROR = "Идентификатор должен быть положительным числом."
+
+
+def validate_api_id(value: object) -> int:
+    if isinstance(value, bool):
+        raise ValueError(ID_ERROR)
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str) and value.isascii() and value.isdigit():
+        number = int(value)
+    else:
+        raise ValueError(ID_ERROR)
+    if not 1 <= number <= 2**63 - 1:
+        raise ValueError(ID_ERROR)
+    return number
+
+
+ApiEntityId = Annotated[int, BeforeValidator(validate_api_id), Field(ge=1, le=2**63 - 1)]
+
+
+def parse_working_time(value: object) -> str:
+    if isinstance(value, str):
+        text = value.strip()
+        if (
+            len(text) == 5
+            and text[2] == ":"
+            and text[:2].isascii()
+            and text[:2].isdigit()
+            and text[3:] in {"00", "30"}
+            and 0 <= int(text[:2]) <= 23
+        ):
+            return text
+    raise ValueError(WORKING_TIME_ERROR)
+
+
+class WorkingDay(InputModel):
+    weekday: int = Field(ge=1, le=7)
+    opens_at: str
+    closes_at: str
+
+    @field_validator("opens_at", "closes_at", mode="before")
+    @classmethod
+    def validate_boundary(cls, value: object) -> str:
+        return parse_working_time(value)
+
+    @model_validator(mode="after")
+    def validate_order(self) -> "WorkingDay":
+        if self.opens_at >= self.closes_at:
+            raise ValueError("Время закрытия должно быть позже времени открытия.")
+        return self
+
+
+class WorkingHoursUpdate(InputModel):
+    days: list[WorkingDay] = Field(min_length=1, max_length=7)
+
+    @field_validator("days", mode="before")
+    @classmethod
+    def validate_not_empty(cls, value: object) -> object:
+        if isinstance(value, list) and not value:
+            raise ValueError("Укажите хотя бы один рабочий день.")
+        return value
+
+    @field_validator("days")
+    @classmethod
+    def validate_unique_weekdays(cls, value: list[WorkingDay]) -> list[WorkingDay]:
+        seen: set[int] = set()
+        for day in value:
+            if day.weekday in seen:
+                raise ValueError("День недели указан дважды.")
+            seen.add(day.weekday)
+        return value
+
+
+class WorkingHours(BaseModel):
+    clinic_id: EntityId
+    days: list[WorkingDay]
+
+
+class DepartmentCreate(InputModel):
+    name: str = Field(min_length=1, max_length=NAME_MAX_LENGTH)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def validate_name(cls, value: object) -> object:
+        if isinstance(value, str):
+            text = value.strip()
+            if "\x00" in text:
+                raise ValueError("Нулевой символ в тексте недопустим.")
+            if not 1 <= len(text) <= NAME_MAX_LENGTH:
+                raise ValueError(
+                    f"Название отделения должно содержать от 1 до {NAME_MAX_LENGTH} символов."
+                )
+            return text
+        return value
+
+
+class Department(BaseModel):
+    id: EntityId
+    clinic_id: EntityId
+    name: str
+    created_at: datetime
+
+
+class RoomCreate(InputModel):
+    number: str = Field(min_length=1, max_length=ROOM_NUMBER_MAX_LENGTH)
+    specialties: list[Annotated[str, Field(min_length=1, max_length=NAME_MAX_LENGTH)]] = Field(
+        min_length=1
+    )
+
+    @field_validator("number", mode="before")
+    @classmethod
+    def validate_number(cls, value: object) -> object:
+        if isinstance(value, str):
+            text = value.strip()
+            if "\x00" in text:
+                raise ValueError("Нулевой символ в тексте недопустим.")
+            if not 1 <= len(text) <= ROOM_NUMBER_MAX_LENGTH:
+                raise ValueError(
+                    f"Номер кабинета должен содержать от 1 до {ROOM_NUMBER_MAX_LENGTH} символов."
+                )
+            return text
+        return value
+
+    @field_validator("specialties", mode="before")
+    @classmethod
+    def validate_specialties(cls, value: object) -> object:
+        if not isinstance(value, list):
+            return value
+        if not value:
+            raise ValueError("Укажите хотя бы одну специализацию кабинета.")
+        result: list[object] = []
+        seen: set[str] = set()
+        for item in value:
+            if isinstance(item, str):
+                text = item.strip()
+                if "\x00" in text:
+                    raise ValueError("Нулевой символ в тексте недопустим.")
+                if not 1 <= len(text) <= NAME_MAX_LENGTH:
+                    raise ValueError(
+                        f"Название специализации должно содержать от 1 до {NAME_MAX_LENGTH} символов."
+                    )
+                key = text.casefold()
+                if key in seen:
+                    raise ValueError("Специализация кабинета указана дважды.")
+                seen.add(key)
+                result.append(text)
+            else:
+                result.append(item)
+        return result
+
+
+class Room(BaseModel):
+    id: EntityId
+    department_id: EntityId
+    number: str
+    specialties: list[str]
+    created_at: datetime
+
+
+class Assignment(BaseModel):
+    id: EntityId
+    room_id: EntityId
+    slot_id: EntityId
+    doctor_id: EntityId
+    doctor_name: str
+    doctor_specialty: str
+    starts_at: datetime
+    ends_at: datetime
+    local_date: date
+    created_at: datetime
+
+
+class RoomDetail(Room):
+    assignments: list[Assignment]
+
+
+class DepartmentDetail(Department):
+    rooms: list[RoomDetail]
+
+
+class AssignDoctor(InputModel):
+    doctor_id: ApiEntityId
+    slot_id: ApiEntityId

@@ -14,7 +14,7 @@ from starlette.exceptions import HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api import create_api_router
-from app.errors import ConflictError, NotFoundError
+from app.errors import ConflictError, InvalidDataError, NotFoundError
 from app.repository import ClinicRepository
 from app.web import create_web_router
 
@@ -70,6 +70,23 @@ def create_app(database_path: Path | None = None, *, demo: bool = False) -> Fast
     @app.exception_handler(ConflictError)
     async def conflict(request: Request, error: ConflictError) -> Response:
         return error_response(request, 409, str(error))
+
+    @app.exception_handler(InvalidDataError)
+    async def invalid_data(request: Request, error: InvalidDataError) -> Response:
+        if request.url.path.startswith("/api/"):
+            return JSONResponse(
+                {
+                    "detail": [
+                        {
+                            "type": "value_error",
+                            "loc": ["body", error.field],
+                            "msg": f"Value error, {error}",
+                        }
+                    ]
+                },
+                status_code=422,
+            )
+        return error_response(request, 422, str(error))
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, error: RequestValidationError) -> Response:

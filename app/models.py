@@ -5,6 +5,7 @@ from enum import StrEnum
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 LOCAL_TIMEZONE = timezone(timedelta(hours=3), name="МСК")
 NAME_MAX_LENGTH = 120
@@ -68,6 +69,149 @@ class Doctor(BaseModel):
     clinic_id: EntityId
     full_name: str
     specialty: str
+
+
+def _parse_clock(value: str) -> time:
+    """Проверяет время ЧЧ:ММ с шагом 30 минут и возвращает time."""
+    try:
+        parsed = time.fromisoformat(value)
+    except ValueError as error:
+        raise ValueError("Укажите время в формате ЧЧ:ММ.") from error
+    if len(value) != 5 or parsed.isoformat(timespec="minutes") != value:
+        raise ValueError("Укажите время в формате ЧЧ:ММ.")
+    if parsed.minute not in (0, 30) or parsed.second or parsed.microsecond or parsed.tzinfo:
+        raise ValueError("Выберите границу получаса — :00 или :30.")
+    return parsed
+
+
+class WorkingHours(BaseModel):
+    clinic_id: EntityId
+    opens_at: str
+    closes_at: str
+
+
+class WorkingHoursUpdate(InputModel):
+    opens_at: str
+    closes_at: str
+
+    @field_validator("opens_at", "closes_at")
+    @classmethod
+    def validate_clock(cls, value: str) -> str:
+        _parse_clock(value)
+        return value
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> "WorkingHoursUpdate":
+        if self.opens_at >= self.closes_at:
+            raise ValueError("Окончание рабочих часов должно быть позже начала.")
+        return self
+
+
+def _validate_short_name(value: object, label: str) -> object:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not 1 <= len(stripped) <= NAME_MAX_LENGTH:
+            error_type = "string_too_short" if len(stripped) < 1 else "string_too_long"
+            raise PydanticCustomError(
+                error_type,
+                f"{label} должно содержать от 1 до 120 символов.",
+            )
+        return stripped
+    return value
+
+
+class DepartmentCreate(InputModel):
+    name: str = Field(min_length=1, max_length=NAME_MAX_LENGTH)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def validate_name(cls, value: object) -> object:
+        return _validate_short_name(value, "Название отделения")
+
+
+class Department(BaseModel):
+    id: EntityId
+    clinic_id: EntityId
+    name: str
+
+
+SpecialtyName = Annotated[str, Field(min_length=1, max_length=NAME_MAX_LENGTH)]
+
+
+class RoomCreate(InputModel):
+    name: str = Field(min_length=1, max_length=NAME_MAX_LENGTH)
+    specialties: list[SpecialtyName] = Field(max_length=20)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def validate_name(cls, value: object) -> object:
+        return _validate_short_name(value, "Название кабинета")
+
+    @field_validator("specialties")
+    @classmethod
+    def validate_specialties(cls, value: list[str]) -> list[str]:
+        if not value:
+            raise ValueError("Укажите хотя бы одну специализацию кабинета.")
+        if any("\x00" in item for item in value):
+            raise ValueError("Нулевой символ в тексте недопустим.")
+        if len(set(value)) != len(value):
+            raise ValueError("Специализации кабинета не должны повторяться.")
+        return value
+
+
+class Room(BaseModel):
+    id: EntityId
+    department_id: EntityId
+    name: str
+    specialties: list[str]
+
+
+class AssignedSlot(BaseModel):
+    assignment_id: EntityId
+    slot_id: EntityId
+    starts_at: datetime
+    ends_at: datetime
+
+
+class RoomDoctor(BaseModel):
+    doctor_id: EntityId
+    full_name: str
+    specialty: str
+    slots: list[AssignedSlot]
+
+
+class RoomDetails(BaseModel):
+    id: EntityId
+    department_id: EntityId
+    name: str
+    specialties: list[str]
+    doctors: list[RoomDoctor]
+
+
+class DepartmentDetails(BaseModel):
+    id: EntityId
+    clinic_id: EntityId
+    name: str
+    rooms: list[RoomDetails]
+
+
+class AssignmentCreate(InputModel):
+    doctor_id: EntityId
+    slot_id: EntityId
+
+
+class RoomAssignment(BaseModel):
+    id: EntityId
+    room_id: EntityId
+    department_id: EntityId
+    clinic_id: EntityId
+    doctor_id: EntityId
+    doctor_name: str
+    specialty: str
+    slot_id: EntityId
+    starts_at: datetime
+    ends_at: datetime
+    created_at: datetime
 
 
 class ScheduleIntervalCreate(InputModel):

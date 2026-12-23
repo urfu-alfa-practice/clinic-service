@@ -18,7 +18,7 @@ from app.models import (
     VisitComplete,
     local_today,
 )
-from app.repository import SCHEMA, ClinicRepository, timestamp
+from app.repository import SCHEDULE_INTERVALS_SCHEMA, SCHEMA, ClinicRepository, timestamp
 
 
 def test_concurrent_bookings_for_one_slot(repository: ClinicRepository) -> None:
@@ -180,7 +180,7 @@ def test_migration_preserves_existing_data_and_schedule_booking(tmp_path: Path) 
 
     with TestClient(create_app(repository.database_path, demo=True)):
         with repository._connect() as connection:
-            assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+            assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
         assert repository.list_slots(1, day) == previous_slots
         assert repository.list_appointments() == previous_appointments
         repository.create_schedule_interval(
@@ -197,6 +197,25 @@ def test_migration_preserves_existing_data_and_schedule_booking(tmp_path: Path) 
     assert repository.list_appointments() == previous_appointments
     slot = new_slots[0]
     assert repository.book(AppointmentCreate(slot_id=slot.id, patient_id=1)).slot_id == slot.id
+
+
+def test_migration_from_version_two_preserves_existing_data(tmp_path: Path) -> None:
+    repository = ClinicRepository(tmp_path / "version-two.sqlite3")
+    today = local_today()
+    with repository._connect() as connection:
+        connection.executescript(SCHEMA + SCHEDULE_INTERVALS_SCHEMA + "PRAGMA user_version = 2;")
+        populate_demo(connection, today=today)
+    previous_slots = repository.list_slots(1, today + timedelta(days=1))
+    previous_appointments = repository.list_appointments()
+
+    with TestClient(create_app(repository.database_path)):
+        with repository._connect() as connection:
+            assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+            assert connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'room_assignments'"
+            ).fetchone()
+        assert repository.list_slots(1, today + timedelta(days=1)) == previous_slots
+        assert repository.list_appointments() == previous_appointments
 
 
 def test_app_factory_does_not_create_files(tmp_path: Path) -> None:

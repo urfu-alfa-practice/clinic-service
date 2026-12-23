@@ -9,11 +9,22 @@ from app.models import (
     Appointment,
     AppointmentCreate,
     Clinic,
+    ClinicStructure,
+    Department,
+    DepartmentCreate,
     Doctor,
     EntityId,
+    ErrorResponse,
+    OpeningHours,
+    OpeningHoursUpdate,
     Patient,
     PatientCard,
     PatientCreate,
+    Room,
+    RoomAssignment,
+    RoomAssignmentCreate,
+    RoomAssignmentRemoved,
+    RoomCreate,
     Slot,
     VisitComplete,
 )
@@ -22,6 +33,95 @@ from app.repository import ClinicRepository
 
 def create_api_router(repository: ClinicRepository) -> APIRouter:
     router = APIRouter(prefix="/api")
+    error_responses = {
+        404: {"model": ErrorResponse},
+        409: {"model": ErrorResponse},
+        422: {"model": ErrorResponse},
+    }
+    read_error_responses = {
+        404: {"model": ErrorResponse},
+        422: {"model": ErrorResponse},
+    }
+
+    @router.get(
+        "/clinics/{clinic_id}/departments",
+        operation_id="getClinicStructure",
+        response_model=ClinicStructure,
+        responses=read_error_responses,
+        tags=["Структура поликлиники"],
+        summary="Получить структуру поликлиники",
+    )
+    def get_clinic_structure(clinic_id: EntityId) -> ClinicStructure:
+        return repository.get_clinic_structure(clinic_id)
+
+    @router.post(
+        "/clinics/{clinic_id}/departments",
+        operation_id="addDepartment",
+        status_code=201,
+        response_model=Department,
+        responses=error_responses,
+        tags=["Структура поликлиники"],
+        summary="Создать отделение",
+    )
+    def add_department(clinic_id: EntityId, data: DepartmentCreate) -> Department:
+        return repository.create_department(clinic_id, data)
+
+    @router.post(
+        "/departments/{department_id}/rooms",
+        operation_id="addRoom",
+        status_code=201,
+        response_model=Room,
+        responses=error_responses,
+        tags=["Структура поликлиники"],
+        summary="Создать кабинет со специализациями",
+    )
+    def add_room(department_id: EntityId, data: RoomCreate) -> Room:
+        return repository.create_room(department_id, data)
+
+    @router.get(
+        "/rooms/{room_id}/assignments",
+        operation_id="listRoomAssignments",
+        response_model=list[RoomAssignment],
+        responses=read_error_responses,
+        tags=["Структура поликлиники"],
+        summary="Получить расписание кабинета",
+    )
+    def list_room_assignments(room_id: EntityId) -> list[RoomAssignment]:
+        return repository.list_room_assignments(room_id)
+
+    @router.post(
+        "/rooms/{room_id}/assignments",
+        operation_id="assignRoomSlot",
+        status_code=201,
+        response_model=RoomAssignment,
+        responses=error_responses,
+        tags=["Структура поликлиники"],
+        summary="Назначить существующий слот врача в кабинет",
+    )
+    def assign_room_slot(room_id: EntityId, data: RoomAssignmentCreate) -> RoomAssignment:
+        return repository.assign_room_slot(room_id, data)
+
+    @router.put(
+        "/clinics/{clinic_id}/opening-hours",
+        operation_id="setClinicOpeningHours",
+        response_model=OpeningHours,
+        responses=read_error_responses,
+        tags=["Структура поликлиники"],
+        summary="Полностью заменить недельные часы работы поликлиники",
+    )
+    def set_clinic_opening_hours(clinic_id: EntityId, data: OpeningHoursUpdate) -> OpeningHours:
+        return repository.set_clinic_opening_hours(clinic_id, data)
+
+    @router.delete(
+        "/room-assignments/{slot_id}",
+        operation_id="removeRoomAssignment",
+        response_model=RoomAssignmentRemoved,
+        responses=read_error_responses,
+        tags=["Структура поликлиники"],
+        summary="Снять назначение слота с кабинета",
+    )
+    def remove_room_assignment(slot_id: EntityId) -> RoomAssignmentRemoved:
+        return repository.remove_room_assignment(slot_id)
 
     @router.get("/clinics", tags=["Расписание"], summary="Поликлиники")
     def list_clinics() -> list[Clinic]:

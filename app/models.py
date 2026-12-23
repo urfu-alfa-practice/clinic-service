@@ -70,6 +70,130 @@ class Doctor(BaseModel):
     specialty: str
 
 
+class DepartmentCreate(InputModel):
+    name: str = Field(min_length=1, max_length=NAME_MAX_LENGTH)
+
+
+class Department(BaseModel):
+    id: EntityId
+    clinic_id: EntityId
+    name: str
+
+
+class RoomCreate(InputModel):
+    name: str = Field(min_length=1, max_length=80)
+    specialties: list[Annotated[str, Field(min_length=1, max_length=NAME_MAX_LENGTH)]] = Field(
+        min_length=1, json_schema_extra={"uniqueItems": True}
+    )
+
+    @field_validator("specialties")
+    @classmethod
+    def unique_specialties(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("Специализации кабинета не должны повторяться.")
+        return value
+
+
+class Room(BaseModel):
+    id: EntityId
+    department_id: EntityId
+    name: str
+    specialties: list[str]
+
+
+class RoomSummary(BaseModel):
+    id: EntityId
+    name: str
+    specialties: list[str]
+
+
+class DepartmentWithRooms(BaseModel):
+    id: EntityId
+    name: str
+    rooms: list[RoomSummary]
+
+
+class OpeningInterval(InputModel):
+    opens_at: str = Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+    closes_at: str = Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+
+    @field_validator("opens_at", "closes_at")
+    @classmethod
+    def validate_time(cls, value: str) -> str:
+        try:
+            parsed = time.fromisoformat(value)
+        except ValueError as error:
+            raise ValueError("Укажите время в формате ЧЧ:ММ.") from error
+        if len(value) != 5 or parsed.isoformat(timespec="minutes") != value:
+            raise ValueError("Укажите время в формате ЧЧ:ММ.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> "OpeningInterval":
+        if self.opens_at >= self.closes_at:
+            raise ValueError("Окончание должно быть позже открытия в пределах одного дня.")
+        return self
+
+
+class OpeningDay(InputModel):
+    weekday: int = Field(ge=0, le=6)
+    intervals: list[OpeningInterval]
+
+    @model_validator(mode="after")
+    def validate_intervals(self) -> "OpeningDay":
+        ordered = sorted(self.intervals, key=lambda interval: interval.opens_at)
+        if any(
+            previous.closes_at > current.opens_at
+            for previous, current in zip(ordered, ordered[1:], strict=False)
+        ):
+            raise ValueError("Интервалы одного дня не должны пересекаться.")
+        return self
+
+
+class OpeningHoursUpdate(InputModel):
+    days: list[OpeningDay] = Field(min_length=7, max_length=7)
+
+    @model_validator(mode="after")
+    def validate_days(self) -> "OpeningHoursUpdate":
+        if {day.weekday for day in self.days} != set(range(7)):
+            raise ValueError("Укажите каждый день недели ровно один раз.")
+        return self
+
+
+class OpeningHours(BaseModel):
+    clinic_id: EntityId
+    days: list[OpeningDay]
+
+
+class ClinicStructure(BaseModel):
+    clinic_id: EntityId
+    opening_hours: list[OpeningDay]
+    departments: list[DepartmentWithRooms]
+
+
+class RoomAssignmentCreate(InputModel):
+    slot_id: EntityId
+
+
+class RoomAssignment(BaseModel):
+    id: EntityId
+    room_id: EntityId
+    slot_id: EntityId
+    doctor_id: EntityId
+    doctor_name: str
+    starts_at: datetime
+    ends_at: datetime
+
+
+class RoomAssignmentRemoved(BaseModel):
+    slot_id: EntityId
+    removed: bool
+
+
+class ErrorResponse(BaseModel):
+    detail: str
+
+
 class ScheduleIntervalCreate(InputModel):
     clinic_id: EntityId
     doctor_id: EntityId

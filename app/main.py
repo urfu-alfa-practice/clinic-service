@@ -74,6 +74,15 @@ def create_app(database_path: Path | None = None, *, demo: bool = False) -> Fast
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, error: RequestValidationError) -> Response:
         if request.url.path.startswith("/api/"):
+            if request.url.path.startswith(
+                (
+                    "/api/clinics/",
+                    "/api/departments/",
+                    "/api/rooms/",
+                    "/api/room-assignments/",
+                )
+            ):
+                return JSONResponse({"detail": "Некорректные данные запроса."}, status_code=422)
             return await request_validation_exception_handler(request, error)
         return error_response(request, 422, "Проверьте адрес, дату и номера записей в запросе.")
 

@@ -19,6 +19,17 @@ SPEC = FIXTURES / "design_valid.openapi.yaml"
 DOC_TEMPLATE = ROOT / "docs" / "design" / "template.md"
 SPEC_TEMPLATE = ROOT / "docs" / "design" / "template.openapi.yaml"
 SECTIONS = ("Требования и допущения", "Модель данных", "Контракты API", "Сценарии проверки")
+DEPARTMENT_OPERATIONS = frozenset(
+    (
+        ("get", "/api/clinics/{}/departments"),
+        ("post", "/api/clinics/{}/departments"),
+        ("post", "/api/departments/{}/rooms"),
+        ("get", "/api/rooms/{}/assignments"),
+        ("post", "/api/rooms/{}/assignments"),
+        ("put", "/api/clinics/{}/opening-hours"),
+        ("delete", "/api/room-assignments/{}"),
+    )
+)
 
 
 @pytest.fixture(scope="module")
@@ -315,7 +326,7 @@ def test_existing_operations_match_app(design_check: ModuleType, client: TestCli
         for method in item
         if method in design_check.METHODS
     }
-    assert actual == set(design_check.EXISTING_OPERATIONS)
+    assert actual == set(design_check.EXISTING_OPERATIONS) | DEPARTMENT_OPERATIONS
 
 
 def test_spec_template_is_parseable_and_leads_to_right_version() -> None:

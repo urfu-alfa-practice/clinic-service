@@ -231,3 +231,80 @@ class PatientCard(BaseModel):
     patient: Patient
     appointments: list[Appointment]
     lab_results: list[LabResult]
+
+
+DepartmentText = Annotated[str, Field(min_length=1, max_length=120, pattern=r"\S")]
+Clock = Annotated[str, Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")]
+Weekday = Annotated[int, Field(ge=1, le=7)]
+
+
+class HoursInput(InputModel):
+    opens_at: Clock
+    closes_at: Clock
+
+    @model_validator(mode="after")
+    def check_hours(self):
+        if self.opens_at >= self.closes_at:
+            raise ValueError("Закрытие должно быть позже открытия.")
+        return self
+
+
+class Hours(HoursInput):
+    clinic_id: EntityId
+    weekday: Weekday
+
+
+class DepartmentInput(InputModel):
+    name: DepartmentText
+
+
+class Department(DepartmentInput):
+    id: EntityId
+    clinic_id: EntityId
+
+
+class RoomInput(InputModel):
+    number: DepartmentText
+    specialties: list[DepartmentText] = Field(min_length=1)
+
+    @field_validator("specialties")
+    @classmethod
+    def distinct_specialties(cls, values: list[str]) -> list[str]:
+        if any("\x00" in item for item in values):
+            raise ValueError("Недопустимый символ в специальности.")
+        if len({item.casefold() for item in values}) != len(values):
+            raise ValueError("Специальности не должны повторяться.")
+        return values
+
+
+class Room(RoomInput):
+    id: EntityId
+    department_id: EntityId
+
+
+class AssignmentInput(InputModel):
+    slot_id: EntityId = Field(strict=True)
+
+
+class SlotInfo(BaseModel):
+    slot_id: EntityId
+    doctor_id: EntityId
+    starts_at: datetime
+    ends_at: datetime
+
+
+class Assignment(SlotInfo):
+    room_id: EntityId
+
+
+class DoctorVisit(SlotInfo):
+    doctor_name: str
+
+
+class RoomSchedule(RoomInput):
+    id: EntityId
+    assignments: list[DoctorVisit] = Field(default_factory=list)
+
+
+class DepartmentSchedule(Department):
+    rooms: list[RoomSchedule]

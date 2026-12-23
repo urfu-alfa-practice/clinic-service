@@ -1,21 +1,31 @@
 """JSON API использует те же операции и правила, что и браузерный интерфейс."""
 
-from datetime import date
+from datetime import date, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Response
 
 from app.models import (
+    ApiError,
     Appointment,
     AppointmentCreate,
+    Assignment,
+    AssignmentCreate,
     Clinic,
+    Department,
+    DepartmentCreate,
+    DepartmentView,
     Doctor,
     EntityId,
     Patient,
     PatientCard,
     PatientCreate,
+    Room,
+    RoomCreate,
     Slot,
     VisitComplete,
+    WorkingHours,
+    local_today,
 )
 from app.repository import ClinicRepository
 
@@ -82,5 +92,99 @@ def create_api_router(repository: ClinicRepository) -> APIRouter:
     )
     def complete(appointment_id: EntityId, data: VisitComplete) -> Appointment:
         return repository.complete(appointment_id, data)
+
+    router.include_router(departments_router(repository))
+    return router
+
+
+def departments_router(repository: ClinicRepository) -> APIRouter:
+    router = APIRouter(
+        tags=["Отделения"], responses={404: {"model": ApiError, "description": "Объект не найден"}}
+    )
+    conflict = {409: {"model": ApiError, "description": "Конфликт с текущим состоянием"}}
+    created = {
+        **conflict,
+        201: {
+            "headers": {
+                "Location": {
+                    "schema": {"type": "string", "format": "uri-reference"},
+                    "required": True,
+                }
+            }
+        },
+    }
+
+    @router.get(
+        "/clinics/{clinic_id}/working-hours",
+        operation_id="getWorkingHours",
+        summary="Рабочие часы поликлиники",
+    )
+    def get_working_hours(clinic_id: EntityId) -> WorkingHours:
+        return repository.get_working_hours(clinic_id)
+
+    @router.put(
+        "/clinics/{clinic_id}/working-hours",
+        operation_id="setWorkingHours",
+        summary="Задать часы по МСК",
+        responses=conflict,
+    )
+    def set_working_hours(clinic_id: EntityId, data: WorkingHours) -> WorkingHours:
+        return repository.set_working_hours(clinic_id, data)
+
+    @router.get(
+        "/clinics/{clinic_id}/departments",
+        operation_id="listDepartments",
+        summary="Отделения поликлиники",
+    )
+    def list_departments(clinic_id: EntityId) -> list[Department]:
+        return repository.list_departments(clinic_id)
+
+    @router.post(
+        "/clinics/{clinic_id}/departments",
+        status_code=201,
+        operation_id="createDepartment",
+        summary="Создать отделение",
+        responses=created,
+    )
+    def create_department(
+        clinic_id: EntityId, data: DepartmentCreate, response: Response
+    ) -> Department:
+        department = repository.create_department(clinic_id, data)
+        response.headers["Location"] = f"/api/departments/{department.id}"
+        return department
+
+    @router.post(
+        "/departments/{department_id}/rooms",
+        status_code=201,
+        operation_id="createRoom",
+        summary="Добавить кабинет",
+        responses=created,
+    )
+    def create_room(department_id: EntityId, data: RoomCreate, response: Response) -> Room:
+        room = repository.create_room(department_id, data)
+        response.headers["Location"] = f"/api/rooms/{room.id}"
+        return room
+
+    @router.post(
+        "/rooms/{room_id}/assignments",
+        status_code=201,
+        operation_id="assignSlot",
+        summary="Назначить врача на слот",
+        responses=created,
+    )
+    def assign_slot(room_id: EntityId, data: AssignmentCreate, response: Response) -> Assignment:
+        assignment = repository.assign_slot(room_id, data.slot_id)
+        response.headers["Location"] = f"/api/rooms/{room_id}/assignments/{data.slot_id}"
+        return assignment
+
+    @router.get(
+        "/departments/{department_id}",
+        operation_id="getDepartment",
+        summary="Кабинеты и врачи на дату по МСК",
+    )
+    def get_department(
+        department_id: EntityId, day: Annotated[date | None, Query(alias="date")] = None
+    ) -> DepartmentView:
+        return repository.get_department(department_id, day or local_today() + timedelta(days=1))
 
     return router

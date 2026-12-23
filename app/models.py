@@ -231,3 +231,84 @@ class PatientCard(BaseModel):
     patient: Patient
     appointments: list[Appointment]
     lab_results: list[LabResult]
+
+
+HalfHour = Annotated[str, Field(pattern=r"^([01][0-9]|2[0-3]):(00|30)$")]
+Specialty = Annotated[str, Field(min_length=1, max_length=NAME_MAX_LENGTH)]
+
+
+class ApiError(BaseModel):
+    detail: str
+
+
+class WorkingHours(InputModel):
+    opens_at: HalfHour
+    closes_at: HalfHour
+
+    @model_validator(mode="after")
+    def validate_order(self) -> "WorkingHours":
+        if self.opens_at >= self.closes_at:
+            raise ValueError("Открытие должно быть раньше закрытия в пределах одной даты.")
+        return self
+
+    def contains(self, start: datetime, end: datetime) -> bool:
+        day = start.astimezone(LOCAL_TIMEZONE).date()
+        opening = datetime.combine(day, time.fromisoformat(self.opens_at), LOCAL_TIMEZONE)
+        closing = datetime.combine(day, time.fromisoformat(self.closes_at), LOCAL_TIMEZONE)
+        return opening <= start < end <= closing
+
+
+class DepartmentCreate(InputModel):
+    name: str = Field(min_length=1, max_length=NAME_MAX_LENGTH)
+
+
+class Department(DepartmentCreate):
+    id: EntityId
+    clinic_id: EntityId
+
+
+class RoomCreate(InputModel):
+    number: str = Field(min_length=1, max_length=20)
+    specialties: list[Specialty] = Field(min_length=1)
+
+    @field_validator("specialties")
+    @classmethod
+    def validate_specialties(cls, values: list[str]) -> list[str]:
+        if any("\x00" in value for value in values):
+            raise ValueError("Нулевой символ в тексте недопустим.")
+        if len({value.casefold() for value in values}) != len(values):
+            raise ValueError("Специализации кабинета не должны повторяться.")
+        return values
+
+
+class Room(RoomCreate):
+    id: EntityId
+    department_id: EntityId
+
+
+class AssignmentCreate(InputModel):
+    slot_id: EntityId = Field(strict=True)
+
+
+class Assignment(BaseModel):
+    room_id: EntityId
+    slot_id: EntityId
+    doctor_id: EntityId
+    doctor_name: str
+    specialty: str
+    starts_at: datetime
+    ends_at: datetime
+
+    @field_validator("starts_at", "ends_at")
+    @classmethod
+    def to_moscow(cls, value: datetime) -> datetime:
+        return value.astimezone(LOCAL_TIMEZONE)
+
+
+class RoomView(Room):
+    assignments: list[Assignment]
+
+
+class DepartmentView(Department):
+    date: date
+    rooms: list[RoomView]

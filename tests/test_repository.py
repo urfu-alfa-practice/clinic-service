@@ -18,7 +18,7 @@ from app.models import (
     VisitComplete,
     local_today,
 )
-from app.repository import SCHEMA, ClinicRepository, timestamp
+from app.repository import SCHEDULE_INTERVALS_SCHEMA, SCHEMA, ClinicRepository, timestamp
 
 
 def test_concurrent_bookings_for_one_slot(repository: ClinicRepository) -> None:
@@ -180,7 +180,7 @@ def test_migration_preserves_existing_data_and_schedule_booking(tmp_path: Path) 
 
     with TestClient(create_app(repository.database_path, demo=True)):
         with repository._connect() as connection:
-            assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+            assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
         assert repository.list_slots(1, day) == previous_slots
         assert repository.list_appointments() == previous_appointments
         repository.create_schedule_interval(
@@ -203,3 +203,38 @@ def test_app_factory_does_not_create_files(tmp_path: Path) -> None:
     path = tmp_path / "not-created" / "clinic.sqlite3"
     create_app(path, demo=True)
     assert not path.parent.exists()
+
+
+def test_department_migration_preserves_version_two_data(tmp_path: Path) -> None:
+    repository = ClinicRepository(tmp_path / "version-two.sqlite3")
+    today = local_today()
+    day = today + timedelta(days=1)
+    with repository._connect() as connection:
+        connection.executescript(SCHEMA + SCHEDULE_INTERVALS_SCHEMA + "PRAGMA user_version = 2;")
+        populate_demo(connection, today=today)
+    repository.create_schedule_interval(
+        ScheduleIntervalCreate(
+            clinic_id=1, doctor_id=1, date=day, start_time="11:00", end_time="11:30"
+        )
+    )
+    slots = repository.list_slots(1, day)
+    appointments = repository.list_appointments()
+    patients = repository.list_patients()
+
+    for _ in range(2):
+        with TestClient(
+            create_app(repository.database_path, demo=True), base_url="http://127.0.0.1"
+        ) as client:
+            assert client.get("/api/clinics/1/departments").json() == []
+            assert client.get("/api/clinics/1/work-hours").json() == {
+                "opens_at": "08:00",
+                "closes_at": "18:00",
+            }
+    with repository._connect() as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute("SELECT COUNT(*) FROM schedule_intervals").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM room_assignments").fetchone()[0] == 0
+    assert repository.list_slots(1, day) == slots
+    assert repository.list_appointments() == appointments
+    assert repository.list_patients() == patients

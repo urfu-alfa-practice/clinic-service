@@ -4,7 +4,15 @@ from datetime import UTC, date, datetime, time, timedelta, timezone
 from enum import StrEnum
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    computed_field,
+    field_validator,
+    model_validator,
+)
 
 LOCAL_TIMEZONE = timezone(timedelta(hours=3), name="МСК")
 NAME_MAX_LENGTH = 120
@@ -12,6 +20,9 @@ NOTE_MAX_LENGTH = 4000
 SLOT_DURATION = timedelta(minutes=30)
 SCHEDULE_START_IN_PAST = "Рабочий интервал должен начинаться в будущем."
 EntityId = Annotated[int, Field(ge=1, le=2**63 - 1)]
+HalfHourTime = Annotated[str, Field(pattern=r"^([01][0-9]|2[0-3]):(00|30)$")]
+TextName = Annotated[str, Field(min_length=1, max_length=NAME_MAX_LENGTH)]
+RoomNumber = Annotated[str, Field(min_length=1, max_length=20)]
 
 
 def local_today() -> date:
@@ -68,6 +79,86 @@ class Doctor(BaseModel):
     clinic_id: EntityId
     full_name: str
     specialty: str
+
+
+class WorkHours(InputModel):
+    opens_at: HalfHourTime
+    closes_at: HalfHourTime
+
+    @field_validator("closes_at")
+    @classmethod
+    def validate_order(cls, value: str, info: ValidationInfo) -> str:
+        if "opens_at" in info.data and value <= info.data["opens_at"]:
+            raise ValueError("Окончание должно быть позже начала.")
+        return value
+
+    def contains(self, starts_at: datetime, ends_at: datetime) -> bool:
+        start = starts_at.astimezone(LOCAL_TIMEZONE)
+        end = ends_at.astimezone(LOCAL_TIMEZONE)
+        return (
+            start.date() == end.date()
+            and time.fromisoformat(self.opens_at) <= start.time()
+            and end.time() <= time.fromisoformat(self.closes_at)
+        )
+
+
+class DepartmentCreate(InputModel):
+    name: TextName
+
+
+class Department(BaseModel):
+    id: EntityId
+    clinic_id: EntityId
+    name: TextName
+
+
+class RoomCreate(InputModel):
+    number: RoomNumber
+    specialties: list[TextName] = Field(min_length=1)
+
+    @field_validator("specialties")
+    @classmethod
+    def validate_specialties(cls, values: list[str]) -> list[str]:
+        if any("\x00" in value for value in values):
+            raise ValueError("Нулевой символ в тексте недопустим.")
+        if len({value.casefold() for value in values}) != len(values):
+            raise ValueError("Специализации кабинета должны быть уникальными.")
+        return values
+
+
+class Room(BaseModel):
+    id: EntityId
+    department_id: EntityId
+    number: RoomNumber
+    specialties: list[TextName]
+
+
+class AssignmentCreate(InputModel):
+    slot_id: EntityId
+
+
+class Assignment(BaseModel):
+    id: EntityId
+    room_id: EntityId
+    slot_id: EntityId
+    doctor_id: EntityId
+    doctor_name: TextName
+    specialty: TextName
+    starts_at: datetime
+    ends_at: datetime
+
+
+class RoomDetail(Room):
+    assignments: list[Assignment]
+
+
+class DepartmentDetail(Department):
+    date: date
+    rooms: list[RoomDetail]
+
+
+class ApiError(BaseModel):
+    detail: str
 
 
 class ScheduleIntervalCreate(InputModel):

@@ -4,7 +4,7 @@ from threading import Barrier
 
 import pytest
 from fastapi.testclient import TestClient
-from httpx import Response
+from httpx2 import Response
 
 from app.models import LOCAL_TIMEZONE, local_today
 from app.repository import ClinicRepository, timestamp

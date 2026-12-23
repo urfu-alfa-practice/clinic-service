@@ -1,10 +1,19 @@
 """Общие модели и правила ввода для API, HTML-форм и хранилища."""
 
+import re
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from enum import StrEnum
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    computed_field,
+    field_validator,
+    model_validator,
+)
 
 LOCAL_TIMEZONE = timezone(timedelta(hours=3), name="МСК")
 NAME_MAX_LENGTH = 120
@@ -68,6 +77,94 @@ class Doctor(BaseModel):
     clinic_id: EntityId
     full_name: str
     specialty: str
+
+
+def _date_format(value: object) -> object:
+    # По умолчанию Pydantic также принимает отметки Unix и полночь с датой.
+    if isinstance(value, str) and not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        raise ValueError("Укажите дату в формате ГГГГ-ММ-ДД.")
+    return value
+
+
+CalendarDate = Annotated[date, BeforeValidator(_date_format)]
+LocalTime = Annotated[str, Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")]
+Label = Annotated[str, Field(min_length=1, max_length=NAME_MAX_LENGTH, pattern=r"^[^\x00]+$")]
+
+
+class Hours(InputModel):
+    opens_at: LocalTime
+    closes_at: LocalTime
+
+    @model_validator(mode="after")
+    def check_order(self) -> "Hours":
+        if self.opens_at >= self.closes_at:
+            raise ValueError("Открытие должно быть раньше закрытия.")
+        return self
+
+    def covers(self, start: datetime, end: datetime) -> bool:
+        day = start.astimezone(LOCAL_TIMEZONE).date()
+        opening = datetime.combine(day, time.fromisoformat(self.opens_at), LOCAL_TIMEZONE)
+        closing = datetime.combine(day, time.fromisoformat(self.closes_at), LOCAL_TIMEZONE)
+        return opening <= start and end <= closing
+
+
+class DepartmentCreate(InputModel):
+    name: Label
+
+
+class Department(DepartmentCreate):
+    id: EntityId
+    clinic_id: EntityId
+
+
+class RoomCreate(InputModel):
+    number: str = Field(min_length=1, max_length=20)
+    specialties: list[Label] = Field(min_length=1, json_schema_extra={"uniqueItems": True})
+
+    @field_validator("specialties")
+    @classmethod
+    def unique_specialties(cls, values: list[str]) -> list[str]:
+        if len(set(values)) != len(values):
+            raise ValueError("Специализации не должны повторяться.")
+        return sorted(values)
+
+
+class Room(RoomCreate):
+    id: EntityId
+    department_id: EntityId
+
+
+class AssignmentCreate(InputModel):
+    slot_id: EntityId = Field(strict=True)
+
+
+class Assignment(BaseModel):
+    slot_id: EntityId
+    room_id: EntityId
+    doctor_id: EntityId
+    full_name: str
+    specialty: str
+    starts_at: datetime
+    ends_at: datetime
+
+
+class RoomView(Room):
+    assignments: list[Assignment]
+
+
+class DepartmentView(Department):
+    date: date
+    rooms: list[RoomView]
+
+
+def valid_room_slot(start: datetime, end: datetime) -> bool:
+    local = start.astimezone(LOCAL_TIMEZONE)
+    return (
+        end - start == SLOT_DURATION
+        and local.minute in (0, 30)
+        and local.second == local.microsecond == 0
+        and local.date() == end.astimezone(LOCAL_TIMEZONE).date()
+    )
 
 
 class ScheduleIntervalCreate(InputModel):

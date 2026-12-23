@@ -1,0 +1,682 @@
+openapi: 3.1.0
+info:
+  title: Управление отделениями поликлиники
+  version: '1.0.0'
+  description: |
+    Даты и ежедневные часы задаются по МСК (UTC+3). Начало и конец слота передаются в UTC.
+    В примерах демо-база создана 19 мая 2030 года. На следующий день слот 13
+    врача 1 длится с 09:00 до 09:30 МСК. В реальной базе выберите id из GET /api/slots.
+    Текстовые поля проверяются после удаления крайних пробелов. Неизвестные поля
+    в теле запроса отклоняются. Ошибка записи не меняет состояние базы.
+tags:
+  - name: Часы работы
+  - name: Отделения
+  - name: Кабинеты
+  - name: Назначения
+
+paths:
+  /api/clinics/{clinic_id}/hours:
+    parameters:
+      - $ref: '#/components/parameters/ClinicId'
+    get:
+      operationId: getHours
+      tags: [Часы работы]
+      summary: Получить действующие часы поликлиники
+      responses:
+        '200':
+          description: Действующие часы. До первой настройки поликлиника работает с 08:00 до 20:00 МСК.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Hours'
+              examples:
+                initial:
+                  value: {opens_at: '08:00', closes_at: '20:00'}
+                configured:
+                  value: {opens_at: '09:00', closes_at: '11:00'}
+        '404':
+          description: Поликлиники с таким идентификатором нет.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {detail: Поликлиника не найдена.}
+        '422':
+          $ref: '#/components/responses/InvalidClinicId'
+    put:
+      operationId: setHours
+      tags: [Часы работы]
+      summary: Заменить часы поликлиники на все дни
+      description: |
+        Режим действует немедленно. Проверяются все назначения поликлиники, у которых
+        конец слота позже текущего момента. Прошедшие назначения и слоты без кабинета
+        не препятствуют изменению. Повтор того же запроса сохраняет тот же режим.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Hours'
+            example: {opens_at: '09:00', closes_at: '11:00'}
+      responses:
+        '200':
+          description: Новый режим сохранён. Расписание и записи пациентов не изменились.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Hours'
+              example: {opens_at: '09:00', closes_at: '11:00'}
+        '403':
+          $ref: '#/components/responses/ForeignOrigin'
+        '404':
+          description: Поликлиника не найдена.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {detail: Поликлиника не найдена.}
+        '409':
+          description: П4. Текущее или будущее назначение выходит за новые часы. Прежний режим сохранён.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {detail: Новые часы нарушают существующие назначения}
+        '422':
+          description: Неверный идентификатор, формат времени или порядок границ.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
+              example:
+                detail:
+                  - loc: [body]
+                    type: value_error
+                    msg: 'Value error, Открытие должно быть раньше закрытия.'
+                    input: {opens_at: '11:00', closes_at: '11:00'}
+                    ctx: {error: {}}
+
+  /api/clinics/{clinic_id}/departments:
+    parameters:
+      - $ref: '#/components/parameters/ClinicId'
+    get:
+      operationId: listDepartments
+      tags: [Отделения]
+      summary: Получить отделения выбранной поликлиники
+      responses:
+        '200':
+          description: Отделения по возрастанию id. Для существующей поликлиники без отделений список пуст.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Department'
+              examples:
+                empty:
+                  value: []
+                populated:
+                  value:
+                    - {id: 1, clinic_id: 1, name: Диагностика}
+        '404':
+          description: Поликлиника не найдена.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {detail: Поликлиника не найдена.}
+        '422':
+          $ref: '#/components/responses/InvalidClinicId'
+    post:
+      operationId: createDepartment
+      tags: [Отделения]
+      summary: Добавить отделение в существующую поликлинику
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DepartmentCreate'
+            example: {name: Диагностика}
+      responses:
+        '201':
+          description: Созданное отделение без кабинетов.
+          headers:
+            Location:
+              description: Адрес карточки отделения. Можно передать дату в параметре date.
+              required: true
+              schema: {type: string, format: uri-reference}
+              example: /api/departments/1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Department'
+              example: {id: 1, clinic_id: 1, name: Диагностика}
+        '403':
+          $ref: '#/components/responses/ForeignOrigin'
+        '404':
+          description: Поликлиника не найдена.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {detail: Поликлиника не найдена.}
+        '409':
+          description: В этой поликлинике уже используется такое название.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {detail: Отделение с таким названием уже есть.}
+        '422':
+          description: Ошибка идентификатора или тела запроса, например пустое название.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
+              example:
+                detail:
+                  - loc: [body, name]
+                    type: string_too_short
+                    msg: String should have at least 1 character
+                    input: '   '
+                    ctx: {min_length: 1}
+
+  /api/departments/{department_id}:
+    get:
+      operationId: getDepartment
+      tags: [Отделения]
+      summary: Показать кабинеты и принимающих врачей за день
+      description: |
+        Возвращаются все кабинеты отделения по возрастанию id. В каждом кабинете
+        одна строка на назначенный слот независимо от числа специализаций и наличия
+        пациента. Порядок назначений — по starts_at, затем по slot_id.
+      parameters:
+        - $ref: '#/components/parameters/DepartmentId'
+        - name: date
+          in: query
+          required: false
+          description: Календарная дата по МСК. Если не передана, используется сегодняшняя дата по МСК.
+          schema: {type: string, format: date}
+          example: '2030-05-20'
+      responses:
+        '200':
+          description: Карточка отделения за указанную дату. Пустые коллекции возвращаются как массивы без элементов.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DepartmentView'
+              examples:
+                newlyCreated:
+                  summary: Сразу после создания, запрос по Location без date
+                  value:
+                    id: 1
+                    clinic_id: 1
+                    name: Диагностика
+                    date: '2030-05-19'
+                    rooms: []
+                scheduled:
+                  summary: На 20 мая один врач в кабинете 101, кабинет 102 пуст
+                  value:
+                    id: 1
+                    clinic_id: 1
+                    name: Диагностика
+                    date: '2030-05-20'
+                    rooms:
+                      - id: 1
+                        department_id: 1
+                        number: '101'
+                        specialties: [Кардиолог, Терапевт]
+                        assignments:
+                          - slot_id: 13
+                            room_id: 1
+                            doctor_id: 1
+                            full_name: Соколова Анна Сергеевна
+                            specialty: Терапевт
+                            starts_at: '2030-05-20T06:00:00Z'
+                            ends_at: '2030-05-20T06:30:00Z'
+                      - id: 2
+                        department_id: 1
+                        number: '102'
+                        specialties: [Кардиолог, Терапевт]
+                        assignments: []
+        '404':
+          description: Отделение не найдено.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {detail: Отделение не найдено.}
+        '422':
+          description: Некорректный идентификатор или несуществующая дата.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
+              example:
+                detail:
+                  - loc: [query, date]
+                    type: date_from_datetime_parsing
+                    msg: Input should be a valid date or datetime, day value is outside expected range
+                    input: '2030-02-29'
+                    ctx: {error: day value is outside expected range}
+
+  /api/departments/{department_id}/rooms:
+    post:
+      operationId: createRoom
+      tags: [Кабинеты]
+      summary: Добавить кабинет со специализациями
+      description: Кабинет и все его специализации сохраняются в одной транзакции.
+      parameters:
+        - $ref: '#/components/parameters/DepartmentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomCreate'
+            example: {number: '101', specialties: [Терапевт, Кардиолог]}
+      responses:
+        '201':
+          description: Кабинет с полным набором специализаций.
+          headers:
+            Location:
+              description: Адрес созданного кабинета.
+              required: true
+              schema: {type: string, format: uri-reference}
+              example: /api/rooms/1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Room'
+              example: {id: 1, department_id: 1, number: '101', specialties: [Кардиолог, Терапевт]}
+        '403':
+          $ref: '#/components/responses/ForeignOrigin'
+        '404':
+          description: Отделение не найдено.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {detail: Отделение не найдено.}
+        '409':
+          description: В этом отделении уже есть кабинет с таким номером.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {detail: Номер занят в этом отделении.}
+        '422':
+          description: Ошибка идентификатора, номера или списка специализаций, в том числе повторы после очистки.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
+              example:
+                detail:
+                  - loc: [body, specialties]
+                    type: too_short
+                    msg: List should have at least 1 item after validation, not 0
+                    input: []
+                    ctx: {field_type: List, min_length: 1, actual_length: 0}
+
+  /api/rooms/{room_id}:
+    get:
+      operationId: getRoom
+      tags: [Кабинеты]
+      summary: Получить номер и специализации кабинета по его идентификатору
+      parameters:
+        - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Сведения о кабинете. Назначения за дату доступны в карточке отделения.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Room'
+              example: {id: 1, department_id: 1, number: '101', specialties: [Кардиолог, Терапевт]}
+        '404':
+          description: Кабинет не найден.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {detail: Кабинет не найден.}
+        '422':
+          description: Идентификатор кабинета вне допустимого диапазона.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
+              example:
+                detail:
+                  - loc: [path, room_id]
+                    type: greater_than_equal
+                    msg: Input should be greater than or equal to 1
+                    input: '0'
+                    ctx: {ge: 1}
+
+  /api/rooms/{room_id}/assignments:
+    post:
+      operationId: assignSlot
+      tags: [Назначения]
+      summary: Назначить врача в кабинет на один существующий слот
+      description: |
+        По слоту определяем врача и время. Запись пациента не мешает назначению.
+        После поиска кабинета и слота сначала исключаем пересечение у врача в другом
+        кабинете (П1), даже если одновременно нарушено П3.
+        Врач и отделение должны относиться к одной поликлинике, а специальность врача
+        должна входить в список кабинета. Слот длится 30 минут, начинается в :00 или :30
+        и заканчивается в те же сутки МСК. Начавшийся слот и повторное назначение
+        в тот же кабинет отклоняются. Затем проверяем занятость кабинета (П2),
+        единственный кабинет врача за дату МСК (П3) и обе границы рабочих часов (П4).
+        Проверки состояния и вставка выполняются в одной транзакции.
+      parameters:
+        - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AssignmentCreate'
+            example: {slot_id: 13}
+      responses:
+        '201':
+          description: Назначение создано. Слот и запись пациента не изменились.
+          headers:
+            Location:
+              description: Адрес назначения по уникальному идентификатору слота.
+              required: true
+              schema: {type: string, format: uri-reference}
+              example: /api/assignments/13
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Assignment'
+              example:
+                slot_id: 13
+                room_id: 1
+                doctor_id: 1
+                full_name: Соколова Анна Сергеевна
+                specialty: Терапевт
+                starts_at: '2030-05-20T06:00:00Z'
+                ends_at: '2030-05-20T06:30:00Z'
+        '403':
+          $ref: '#/components/responses/ForeignOrigin'
+        '404':
+          description: Сначала ищем кабинет, затем слот.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                room:
+                  value: {detail: Кабинет не найден.}
+                slot:
+                  value: {detail: Время приёма не найдено.}
+        '409':
+          description: Назначение отклонено. Все прежние назначения сохранены.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                P1:
+                  summary: П1. Пересечение у врача в разных кабинетах, в том числе при одновременном нарушении П3
+                  value: {detail: Врач уже принимает в другом кабинете в это время}
+                P2:
+                  summary: П2. Время разных врачей в одном кабинете пересекается. Общая граница допустима
+                  value: {detail: Кабинет занят другим врачом}
+                P3:
+                  summary: П3. Другой кабинет у врача в ту же дату МСК без пересечения слотов
+                  value: {detail: Врач уже назначен в другой кабинет на эту дату}
+                P4:
+                  summary: П4. Начало раньше открытия или конец позже закрытия. Равенство допустимо
+                  value: {detail: Слот выходит за рабочие часы поликлиники}
+                clinic:
+                  value: {detail: Врач из другой поликлиники.}
+                specialty:
+                  value: {detail: Специальность врача не подходит кабинету.}
+                invalidSlot:
+                  summary: Длительность, время начала или дата конца слота не соответствуют правилам
+                  value: {detail: Слот не подходит для назначения.}
+                started:
+                  value: {detail: Слот уже начался.}
+                duplicate:
+                  value: {detail: Слот уже назначен в этот кабинет.}
+        '422':
+          description: Неверный идентификатор или тело запроса. Передавать врача и время нельзя.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
+              example:
+                detail:
+                  - loc: [body, doctor_id]
+                    type: extra_forbidden
+                    msg: Extra inputs are not permitted
+                    input: 2
+
+  /api/assignments/{slot_id}:
+    get:
+      operationId: getAssignment
+      tags: [Назначения]
+      summary: Получить назначение по идентификатору слота
+      parameters:
+        - name: slot_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/EntityId'
+          example: 13
+      responses:
+        '200':
+          description: Назначение без данных пациента.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Assignment'
+              example:
+                slot_id: 13
+                room_id: 1
+                doctor_id: 1
+                full_name: Соколова Анна Сергеевна
+                specialty: Терапевт
+                starts_at: '2030-05-20T06:00:00Z'
+                ends_at: '2030-05-20T06:30:00Z'
+        '404':
+          description: Для этого идентификатора нет назначения, в том числе если сам слот отсутствует.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {detail: Назначение не найдено.}
+        '422':
+          description: Некорректный идентификатор слота.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
+              example:
+                detail:
+                  - loc: [path, slot_id]
+                    type: greater_than_equal
+                    msg: Input should be greater than or equal to 1
+                    input: '0'
+                    ctx: {ge: 1}
+
+components:
+  parameters:
+    ClinicId:
+      name: clinic_id
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/EntityId'
+      example: 1
+    DepartmentId:
+      name: department_id
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/EntityId'
+      example: 1
+    RoomId:
+      name: room_id
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/EntityId'
+      example: 1
+
+  responses:
+    ForeignOrigin:
+      description: Значение заголовка Origin отличается от адреса приложения.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example: {detail: Запрос с другого сайта запрещён.}
+    InvalidClinicId:
+      description: Некорректный идентификатор поликлиники.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ValidationError'
+          example:
+            detail:
+              - loc: [path, clinic_id]
+                type: greater_than_equal
+                msg: Input should be greater than or equal to 1
+                input: '0'
+                ctx: {ge: 1}
+
+  schemas:
+    EntityId:
+      type: integer
+      minimum: 1
+      maximum: 9223372036854775807
+    LocalTime:
+      type: string
+      description: Местное время в формате ЧЧ:ММ по МСК.
+      pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+    Hours:
+      type: object
+      additionalProperties: false
+      description: Открытие строго раньше закрытия в пределах одних суток.
+      required: [opens_at, closes_at]
+      properties:
+        opens_at: {$ref: '#/components/schemas/LocalTime'}
+        closes_at: {$ref: '#/components/schemas/LocalTime'}
+    Label:
+      type: string
+      minLength: 1
+      maxLength: 120
+      pattern: '\S'
+      not: {pattern: '\u0000'}
+    RoomNumber:
+      type: string
+      minLength: 1
+      maxLength: 20
+      pattern: '\S'
+      not: {pattern: '\u0000'}
+    Specialties:
+      type: array
+      description: Уникальные значения с учётом регистра. В ответе отсортированы по возрастанию текста.
+      minItems: 1
+      uniqueItems: true
+      items: {$ref: '#/components/schemas/Label'}
+    DepartmentCreate:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: {$ref: '#/components/schemas/Label'}
+    Department:
+      type: object
+      required: [id, clinic_id, name]
+      properties:
+        id: {$ref: '#/components/schemas/EntityId'}
+        clinic_id: {$ref: '#/components/schemas/EntityId'}
+        name: {$ref: '#/components/schemas/Label'}
+    RoomCreate:
+      type: object
+      additionalProperties: false
+      required: [number, specialties]
+      properties:
+        number: {$ref: '#/components/schemas/RoomNumber'}
+        specialties: {$ref: '#/components/schemas/Specialties'}
+    Room:
+      type: object
+      required: [id, department_id, number, specialties]
+      properties:
+        id: {$ref: '#/components/schemas/EntityId'}
+        department_id: {$ref: '#/components/schemas/EntityId'}
+        number: {$ref: '#/components/schemas/RoomNumber'}
+        specialties: {$ref: '#/components/schemas/Specialties'}
+    AssignmentCreate:
+      type: object
+      additionalProperties: false
+      required: [slot_id]
+      properties:
+        slot_id: {$ref: '#/components/schemas/EntityId'}
+    UtcInstant:
+      type: string
+      format: date-time
+      pattern: '(Z|\+00:00)$'
+    Assignment:
+      type: object
+      additionalProperties: false
+      required: [slot_id, room_id, doctor_id, full_name, specialty, starts_at, ends_at]
+      properties:
+        slot_id: {$ref: '#/components/schemas/EntityId'}
+        room_id: {$ref: '#/components/schemas/EntityId'}
+        doctor_id: {$ref: '#/components/schemas/EntityId'}
+        full_name: {$ref: '#/components/schemas/Label'}
+        specialty: {$ref: '#/components/schemas/Label'}
+        starts_at: {$ref: '#/components/schemas/UtcInstant'}
+        ends_at: {$ref: '#/components/schemas/UtcInstant'}
+    RoomView:
+      allOf:
+        - $ref: '#/components/schemas/Room'
+        - type: object
+          required: [assignments]
+          properties:
+            assignments:
+              type: array
+              items: {$ref: '#/components/schemas/Assignment'}
+      unevaluatedProperties: false
+    DepartmentView:
+      allOf:
+        - $ref: '#/components/schemas/Department'
+        - type: object
+          required: [date, rooms]
+          properties:
+            date: {type: string, format: date}
+            rooms:
+              type: array
+              items: {$ref: '#/components/schemas/RoomView'}
+      unevaluatedProperties: false
+    Error:
+      type: object
+      required: [detail]
+      properties:
+        detail: {type: string}
+    ValidationError:
+      type: object
+      required: [detail]
+      properties:
+        detail:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [loc, msg, type]
+            properties:
+              loc:
+                type: array
+                items: {type: [string, integer]}
+              msg: {type: string}
+              type: {type: string}
+              input: {}
+              ctx: {type: object}
